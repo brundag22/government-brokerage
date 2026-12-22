@@ -74,6 +74,17 @@ Demo accounts (password: `demo`):
 
 ---
 
+## Where to Host: Main Root (`/`) vs `docs/`
+
+| Hosting Type | Platform Examples | Root Directory | Build Command | Start / Publish Setting |
+| --- | --- | --- | --- | --- |
+| **Live Full-Stack (Node + SQLite)** | Render, Railway, Fly.io, Heroku, VPS | `/` *(main root)* | `npm run build` | Start: `npm start` *(uses `Procfile`, serves `docs/`)* |
+| **Static Demo (Wasmer Edge)** | Wasmer Edge | `/` *(main root)* | `npm run build` | Auto-reads `Staticfile` (`root: docs`) |
+| **Static Demo (GitHub Pages)** | GitHub Pages | `main` branch | *(prebuilt)* | Folder: **`/docs`** *(includes `.nojekyll`)* |
+| **Static Demo (Other CDNs)** | Netlify, Cloudflare Pages | `/` *(main root)* | `npm run build` | Publish / Output directory: **`docs`** |
+
+---
+
 ## Core Role Workflows
 
 - **Citizen**: Transparent fee-capped catalog, 4-step request wizard, 7-stage tracker, single-document `v2` re-upload without losing approved files, simulated escrow ledger, agent ratings, disputes, certificate PDF download, and print-ready SVG QR acknowledgement receipts.
