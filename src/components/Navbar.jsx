@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { ShieldCheck, Sun, Moon, LogOut, Menu, X, RotateCcw } from 'lucide-react';
+import { NotificationBell } from './NotificationBell.jsx';
 
 export function Navbar({ user, theme, demoMode = false, onToggleTheme, onLogout, onNavigate, onDemoLogin, onResetDemo }) {
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -74,6 +75,7 @@ export function Navbar({ user, theme, demoMode = false, onToggleTheme, onLogout,
         </nav>
 
         <div className="nav-actions">
+          {user && <NotificationBell user={user} />}
           <button
             type="button"
             className="btn btn-secondary btn-icon"

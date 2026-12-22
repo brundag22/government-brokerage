@@ -1,14 +1,22 @@
 import { Router } from 'express';
 import xlsx from 'node-xlsx';
-import { db } from '../db.js';
+import { db, withTransaction } from '../db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
-import { writeAudit } from '../utils/audit.js';
+import { writeAudit, createNotification } from '../utils/audit.js';
+import { isFinalizedEscrow, isRequestLocked } from '../utils/workflow.js';
 import { insertCatalogPreset } from './setup.js';
 
 const router = Router();
 
 // All admin routes require admin role
 router.use(authenticate, requireRole('admin'));
+
+function handleHttpError(res, err) {
+  if (err?.status) {
+    return res.status(err.status).json({ error: err.message });
+  }
+  throw err;
+}
 
 // 3 Chart.js analytics dashboard datasets + KPI overview
 router.get('/analytics', (_req, res) => {
@@ -19,9 +27,15 @@ router.get('/analytics', (_req, res) => {
       (SELECT COUNT(*) FROM requests WHERE stage IN ('issued', 'completed')) AS issued_requests,
       (SELECT COUNT(*) FROM agent_profiles WHERE kyc_status = 'pending') AS pending_kyc,
       (SELECT COUNT(*) FROM disputes WHERE status IN ('open', 'under_review')) AS open_disputes,
-      (SELECT COALESCE(SUM(amount_inr), 0) FROM escrow_transactions WHERE status IN ('held', 'released')) AS escrow_volume_inr,
-      (SELECT COALESCE(SUM(agent_fee_inr), 0) FROM escrow_transactions WHERE status = 'released') AS released_fees_inr,
-      (SELECT COALESCE(SUM(agent_fee_inr), 0) FROM escrow_transactions WHERE status = 'refunded') AS refunded_inr
+      (SELECT COALESCE(SUM(amount_inr - refund_amount_inr), 0) FROM escrow_transactions WHERE status IN ('held', 'released', 'partially_refunded')) AS escrow_volume_inr,
+      (SELECT COALESCE(SUM(
+        CASE
+          WHEN status = 'released' THEN agent_fee_inr
+          WHEN status = 'partially_refunded' THEN MAX(0, agent_fee_inr - refund_amount_inr)
+          ELSE 0
+        END
+      ), 0) FROM escrow_transactions) AS released_fees_inr,
+      (SELECT COALESCE(SUM(refund_amount_inr), 0) FROM escrow_transactions) AS refunded_inr
   `).get();
 
   const byStage = db.prepare(`
@@ -46,9 +60,10 @@ router.get('/analytics', (_req, res) => {
   const volumeTrend = db.prepare(`
     SELECT
       substr(created_at, 1, 10) AS day,
-      SUM(amount_inr) AS total_inr,
+      SUM(amount_inr - refund_amount_inr) AS total_inr,
       SUM(govt_fee_inr) AS govt_inr,
       SUM(agent_fee_inr) AS agent_inr,
+      SUM(refund_amount_inr) AS refunded_inr,
       COUNT(*) AS tx_count
     FROM escrow_transactions
     GROUP BY substr(created_at, 1, 10)
@@ -61,14 +76,18 @@ router.get('/analytics', (_req, res) => {
 
 // Load optional starter catalog preset (services/checklists only)
 router.post('/catalog/load-preset', (req, res) => {
-  const added = insertCatalogPreset();
-  writeAudit({
-    actor: req.user,
-    action: 'CATALOG_PRESET_LOADED',
-    entityType: 'service',
-    entityId: 'preset',
-    details: { services_added: added },
-    req,
+  const added = withTransaction(() => {
+    const count = insertCatalogPreset();
+    writeAudit({
+      actor: req.user,
+      action: 'CATALOG_PRESET_LOADED',
+      entityType: 'service',
+      entityId: 'preset',
+      details: { services_added: count },
+      req,
+      strict: true,
+    });
+    return count;
   });
   res.json({ services_added: added });
 });
@@ -84,7 +103,9 @@ router.get('/services', (_req, res) => {
       ORDER BY c.sort_order ASC, s.name ASC
     `)
     .all();
-  const chkStmt = db.prepare('SELECT * FROM service_checklist_items WHERE service_id = ? ORDER BY sort_order ASC, id ASC');
+  const chkStmt = db.prepare(
+    'SELECT * FROM service_checklist_items WHERE service_id = ? AND is_active = 1 ORDER BY sort_order ASC, id ASC'
+  );
   for (const s of services) {
     s.checklist = chkStmt.all(s.id);
   }
@@ -97,9 +118,12 @@ router.post('/categories', (req, res) => {
   if (!name) return res.status(400).json({ error: 'Category name is required.' });
   const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   try {
-    const info = db.prepare('INSERT INTO service_categories (name, slug, description) VALUES (?, ?, ?)').run(name, slug, description);
-    const category = db.prepare('SELECT * FROM service_categories WHERE id = ?').get(info.lastInsertRowid);
-    writeAudit({ actor: req.user, action: 'CATEGORY_CREATED', entityType: 'service_category', entityId: category.id, details: { name }, req });
+    const category = withTransaction(() => {
+      const info = db.prepare('INSERT INTO service_categories (name, slug, description) VALUES (?, ?, ?)').run(name, slug, description);
+      const created = db.prepare('SELECT * FROM service_categories WHERE id = ?').get(info.lastInsertRowid);
+      writeAudit({ actor: req.user, action: 'CATEGORY_CREATED', entityType: 'service_category', entityId: created.id, details: { name }, req, strict: true });
+      return created;
+    });
     res.status(201).json({ category });
   } catch {
     res.status(409).json({ error: 'Category with this name or slug already exists.' });
@@ -122,84 +146,142 @@ router.post('/services', (req, res) => {
   }
 
   try {
-    const info = db.prepare(`
-      INSERT INTO services (category_id, code, name, department, description, govt_fee_inr, max_agent_fee_inr, sla_days)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(categoryId, code, name, department, description, Math.max(0, Math.round(govtFee)), Math.max(0, Math.round(maxAgentFee)), Math.max(1, Math.round(slaDays)));
+    const service = withTransaction(() => {
+      const info = db.prepare(`
+        INSERT INTO services (category_id, code, name, department, description, govt_fee_inr, max_agent_fee_inr, sla_days)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(categoryId, code, name, department, description, Math.max(0, Math.round(govtFee)), Math.max(0, Math.round(maxAgentFee)), Math.max(1, Math.round(slaDays)));
 
-    const chkStmt = db.prepare(`
-      INSERT INTO service_checklist_items (service_id, doc_type, label, description, is_required, sort_order)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    checklist.forEach((item, idx) => {
-      if (item.label) {
-        const dt = String(item.doc_type || item.label).toLowerCase().replace(/[^a-z0-9]+/g, '_');
-        chkStmt.run(info.lastInsertRowid, dt, String(item.label).trim(), String(item.description || '').trim(), item.is_required ? 1 : 0, idx + 1);
-      }
+      const chkStmt = db.prepare(`
+        INSERT INTO service_checklist_items (service_id, doc_type, label, description, is_required, sort_order, is_active)
+        VALUES (?, ?, ?, ?, ?, ?, 1)
+      `);
+      checklist.forEach((item, idx) => {
+        if (item.label) {
+          const dt = String(item.doc_type || item.label).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+          chkStmt.run(info.lastInsertRowid, dt, String(item.label).trim(), String(item.description || '').trim(), item.is_required ? 1 : 0, idx + 1);
+        }
+      });
+
+      const created = db.prepare('SELECT * FROM services WHERE id = ?').get(info.lastInsertRowid);
+      created.checklist = db.prepare('SELECT * FROM service_checklist_items WHERE service_id = ? AND is_active = 1 ORDER BY sort_order ASC').all(created.id);
+
+      writeAudit({
+        actor: req.user,
+        action: 'SERVICE_CREATED',
+        entityType: 'service',
+        entityId: created.code,
+        details: { name, govt_fee_inr: created.govt_fee_inr, max_agent_fee_inr: created.max_agent_fee_inr },
+        req,
+        strict: true,
+      });
+
+      return created;
     });
 
-    const service = db.prepare('SELECT * FROM services WHERE id = ?').get(info.lastInsertRowid);
-    service.checklist = db.prepare('SELECT * FROM service_checklist_items WHERE service_id = ?').all(service.id);
-
-    writeAudit({
-      actor: req.user,
-      action: 'SERVICE_CREATED',
-      entityType: 'service',
-      entityId: service.code,
-      details: { name, govt_fee_inr: service.govt_fee_inr, max_agent_fee_inr: service.max_agent_fee_inr },
-      req,
-    });
     res.status(201).json({ service });
   } catch {
     res.status(409).json({ error: 'A service with this code already exists.' });
   }
 });
 
+// Update service and upsert/soft-deactivate checklist items IN PLACE so request_documents links remain intact
 router.patch('/services/:id', (req, res) => {
-  const existing = db.prepare('SELECT * FROM services WHERE id = ?').get(req.params.id);
-  if (!existing) return res.status(404).json({ error: 'Service not found' });
-
-  const name = req.body?.name !== undefined ? String(req.body.name).trim() : existing.name;
-  const department = req.body?.department !== undefined ? String(req.body.department).trim() : existing.department;
-  const description = req.body?.description !== undefined ? String(req.body.description).trim() : existing.description;
-  const govtFee = req.body?.govt_fee_inr !== undefined ? Math.max(0, Math.round(Number(req.body.govt_fee_inr))) : existing.govt_fee_inr;
-  const maxAgentFee = req.body?.max_agent_fee_inr !== undefined ? Math.max(0, Math.round(Number(req.body.max_agent_fee_inr))) : existing.max_agent_fee_inr;
-  const slaDays = req.body?.sla_days !== undefined ? Math.max(1, Math.round(Number(req.body.sla_days))) : existing.sla_days;
-  const isActive = req.body?.is_active !== undefined ? (req.body.is_active ? 1 : 0) : existing.is_active;
-
-  db.prepare(`
-    UPDATE services
-    SET name = ?, department = ?, description = ?, govt_fee_inr = ?, max_agent_fee_inr = ?, sla_days = ?, is_active = ?, updated_at = datetime('now')
-    WHERE id = ?
-  `).run(name, department, description, govtFee, maxAgentFee, slaDays, isActive, existing.id);
-
-  if (Array.isArray(req.body?.checklist)) {
-    db.prepare('DELETE FROM service_checklist_items WHERE service_id = ?').run(existing.id);
-    const chkStmt = db.prepare(`
-      INSERT INTO service_checklist_items (service_id, doc_type, label, description, is_required, sort_order)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    req.body.checklist.forEach((item, idx) => {
-      if (item.label) {
-        const dt = String(item.doc_type || item.label).toLowerCase().replace(/[^a-z0-9]+/g, '_');
-        chkStmt.run(existing.id, dt, String(item.label).trim(), String(item.description || '').trim(), item.is_required ? 1 : 0, idx + 1);
+  try {
+    const service = withTransaction(() => {
+      const existing = db.prepare('SELECT * FROM services WHERE id = ?').get(req.params.id);
+      if (!existing) {
+        const e = new Error('Service not found');
+        e.status = 404;
+        throw e;
       }
+
+      const name = req.body?.name !== undefined ? String(req.body.name).trim() : existing.name;
+      const department = req.body?.department !== undefined ? String(req.body.department).trim() : existing.department;
+      const description = req.body?.description !== undefined ? String(req.body.description).trim() : existing.description;
+      const govtFee = req.body?.govt_fee_inr !== undefined ? Math.max(0, Math.round(Number(req.body.govt_fee_inr))) : existing.govt_fee_inr;
+      const maxAgentFee = req.body?.max_agent_fee_inr !== undefined ? Math.max(0, Math.round(Number(req.body.max_agent_fee_inr))) : existing.max_agent_fee_inr;
+      const slaDays = req.body?.sla_days !== undefined ? Math.max(1, Math.round(Number(req.body.sla_days))) : existing.sla_days;
+      const isActive = req.body?.is_active !== undefined ? (req.body.is_active ? 1 : 0) : existing.is_active;
+
+      db.prepare(`
+        UPDATE services
+        SET name = ?, department = ?, description = ?, govt_fee_inr = ?, max_agent_fee_inr = ?, sla_days = ?, is_active = ?, updated_at = datetime('now')
+        WHERE id = ?
+      `).run(name, department, description, govtFee, maxAgentFee, slaDays, isActive, existing.id);
+
+      if (Array.isArray(req.body?.checklist)) {
+        const currentItems = db.prepare('SELECT * FROM service_checklist_items WHERE service_id = ?').all(existing.id);
+        const byId = new Map(currentItems.map((c) => [c.id, c]));
+        const byDocType = new Map(currentItems.map((c) => [c.doc_type, c]));
+        const keptIds = new Set();
+
+        const updateStmt = db.prepare(`
+          UPDATE service_checklist_items
+          SET doc_type = ?, label = ?, description = ?, is_required = ?, accepted_formats = ?, sort_order = ?, is_active = 1
+          WHERE id = ?
+        `);
+        const insertStmt = db.prepare(`
+          INSERT INTO service_checklist_items (service_id, doc_type, label, description, is_required, accepted_formats, sort_order, is_active)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+        `);
+
+        req.body.checklist.forEach((item, idx) => {
+          const label = String(item?.label || '').trim();
+          if (!label) return;
+          const docType = String(item.doc_type || label).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+          const desc = String(item.description || '').trim();
+          const isReq = item.is_required ? 1 : 0;
+          const formats = String(item.accepted_formats || 'pdf,jpg,jpeg,png,webp').trim();
+
+          const matchById = item.id && byId.has(Number(item.id)) ? byId.get(Number(item.id)) : null;
+          const match = matchById || byDocType.get(docType) || null;
+
+          if (match && !keptIds.has(match.id)) {
+            updateStmt.run(docType, label, desc, isReq, formats, idx + 1, match.id);
+            keptIds.add(match.id);
+          } else {
+            const info = insertStmt.run(existing.id, docType, label, desc, isReq, formats, idx + 1);
+            keptIds.add(Number(info.lastInsertRowid));
+          }
+        });
+
+        const refCountStmt = db.prepare('SELECT COUNT(*) AS count FROM request_documents WHERE checklist_item_id = ?');
+        const deactivateStmt = db.prepare('UPDATE service_checklist_items SET is_active = 0 WHERE id = ?');
+        const deleteStmt = db.prepare('DELETE FROM service_checklist_items WHERE id = ?');
+
+        for (const oldItem of currentItems) {
+          if (keptIds.has(oldItem.id)) continue;
+          const refs = Number(refCountStmt.get(oldItem.id)?.count || 0);
+          if (refs > 0) {
+            // Preserve foreign-key link for historical uploaded documents
+            deactivateStmt.run(oldItem.id);
+          } else {
+            deleteStmt.run(oldItem.id);
+          }
+        }
+      }
+
+      const updated = db.prepare('SELECT * FROM services WHERE id = ?').get(existing.id);
+      updated.checklist = db.prepare('SELECT * FROM service_checklist_items WHERE service_id = ? AND is_active = 1 ORDER BY sort_order ASC, id ASC').all(existing.id);
+
+      writeAudit({
+        actor: req.user,
+        action: 'SERVICE_UPDATED',
+        entityType: 'service',
+        entityId: updated.code,
+        details: { govt_fee_inr: govtFee, max_agent_fee_inr: maxAgentFee, sla_days: slaDays, is_active: isActive },
+        req,
+        strict: true,
+      });
+
+      return updated;
     });
+
+    res.json({ service });
+  } catch (err) {
+    return handleHttpError(res, err);
   }
-
-  const service = db.prepare('SELECT * FROM services WHERE id = ?').get(existing.id);
-  service.checklist = db.prepare('SELECT * FROM service_checklist_items WHERE service_id = ? ORDER BY sort_order ASC').all(existing.id);
-
-  writeAudit({
-    actor: req.user,
-    action: 'SERVICE_UPDATED',
-    entityType: 'service',
-    entityId: service.code,
-    details: { govt_fee_inr: govtFee, max_agent_fee_inr: maxAgentFee, sla_days: slaDays, is_active: isActive },
-    req,
-  });
-
-  res.json({ service });
 });
 
 // KYC Verification Queue
@@ -224,25 +306,43 @@ router.patch('/agents/:userId/kyc', (req, res) => {
     return res.status(400).json({ error: 'Invalid KYC status.' });
   }
 
-  const profile = db.prepare('SELECT * FROM agent_profiles WHERE user_id = ?').get(req.params.userId);
-  if (!profile) return res.status(404).json({ error: 'Agent profile not found.' });
+  try {
+    withTransaction(() => {
+      const profile = db.prepare('SELECT * FROM agent_profiles WHERE user_id = ?').get(req.params.userId);
+      if (!profile) {
+        const e = new Error('Agent profile not found.');
+        e.status = 404;
+        throw e;
+      }
 
-  db.prepare(`
-    UPDATE agent_profiles
-    SET kyc_status = ?, kyc_notes = ?, verified_by = ?, verified_at = CASE WHEN ? = 'verified' THEN datetime('now') ELSE verified_at END
-    WHERE user_id = ?
-  `).run(status, notes, req.user.id, status, req.params.userId);
+      db.prepare(`
+        UPDATE agent_profiles
+        SET kyc_status = ?, kyc_notes = ?, verified_by = ?, verified_at = CASE WHEN ? = 'verified' THEN datetime('now') ELSE verified_at END
+        WHERE user_id = ?
+      `).run(status, notes, req.user.id, status, req.params.userId);
 
-  writeAudit({
-    actor: req.user,
-    action: `AGENT_KYC_${status.toUpperCase()}`,
-    entityType: 'agent_profile',
-    entityId: profile.id,
-    details: { agent_user_id: Number(req.params.userId), license_id: profile.license_id, notes },
-    req,
-  });
+      writeAudit({
+        actor: req.user,
+        action: `AGENT_KYC_${status.toUpperCase()}`,
+        entityType: 'agent_profile',
+        entityId: profile.id,
+        details: { agent_user_id: Number(req.params.userId), license_id: profile.license_id, notes },
+        req,
+        strict: true,
+      });
 
-  res.json({ ok: true, kyc_status: status });
+      createNotification({
+        userId: Number(req.params.userId),
+        type: 'kyc_update',
+        title: `KYC status updated: ${status}`,
+        message: notes || (status === 'verified' ? 'You can now claim requests from the marketplace.' : 'Review admin notes in your KYC profile.'),
+      });
+    });
+
+    res.json({ ok: true, kyc_status: status });
+  } catch (err) {
+    return handleHttpError(res, err);
+  }
 });
 
 // Force-reassign request to another verified agent
@@ -250,40 +350,75 @@ router.post('/requests/:id/reassign', (req, res) => {
   const newAgentId = Number(req.body?.agent_id);
   const reason = String(req.body?.reason || 'Admin force reassignment').trim();
 
-  const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
-  if (!request) return res.status(404).json({ error: 'Request not found.' });
+  try {
+    const out = withTransaction(() => {
+      const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
+      if (!request) {
+        const e = new Error('Request not found.');
+        e.status = 404;
+        throw e;
+      }
+      if (isRequestLocked(request.stage)) {
+        const e = new Error('Completed requests cannot be reassigned.');
+        e.status = 409;
+        throw e;
+      }
 
-  const agent = db
-    .prepare("SELECT u.id, u.name, ap.kyc_status FROM users u JOIN agent_profiles ap ON ap.user_id = u.id WHERE u.id = ? AND u.role = 'agent'")
-    .get(newAgentId);
-  if (!agent || agent.kyc_status !== 'verified') {
-    return res.status(400).json({ error: 'Target agent must be KYC-verified.' });
+      const agent = db
+        .prepare("SELECT u.id, u.name, ap.kyc_status FROM users u JOIN agent_profiles ap ON ap.user_id = u.id WHERE u.id = ? AND u.role = 'agent'")
+        .get(newAgentId);
+      if (!agent || agent.kyc_status !== 'verified') {
+        const e = new Error('Target agent must be KYC-verified.');
+        e.status = 400;
+        throw e;
+      }
+
+      const oldAgentId = request.agent_id;
+      const nextStage = request.stage === 'submitted' ? 'assigned' : request.stage;
+
+      db.prepare(`
+        UPDATE requests
+        SET agent_id = ?, stage = ?, assigned_at = datetime('now'), updated_at = datetime('now')
+        WHERE id = ?
+      `).run(newAgentId, nextStage, request.id);
+
+      db.prepare(`
+        UPDATE escrow_transactions SET payee_id = ?, updated_at = datetime('now')
+        WHERE request_id = ? AND status IN ('initiated', 'held')
+      `).run(newAgentId, request.id);
+
+      writeAudit({
+        actor: req.user,
+        action: 'REQUEST_FORCE_REASSIGNED',
+        entityType: 'request',
+        entityId: request.ref_id,
+        details: { old_agent_id: oldAgentId, new_agent_id: newAgentId, new_agent_name: agent.name, reason },
+        req,
+        strict: true,
+      });
+
+      createNotification({
+        userId: newAgentId,
+        requestId: request.id,
+        type: 'stage_change',
+        title: `Assigned ${request.ref_id}`,
+        message: `Admin reassigned this request to you (${reason}).`,
+      });
+      createNotification({
+        userId: request.citizen_id,
+        requestId: request.id,
+        type: 'stage_change',
+        title: `${request.ref_id} reassigned`,
+        message: `Your request is now handled by ${agent.name}.`,
+      });
+
+      return { ref_id: request.ref_id, agent_id: newAgentId, agent_name: agent.name };
+    });
+
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    return handleHttpError(res, err);
   }
-
-  const oldAgentId = request.agent_id;
-  const nextStage = request.stage === 'submitted' ? 'assigned' : request.stage;
-
-  db.prepare(`
-    UPDATE requests
-    SET agent_id = ?, stage = ?, assigned_at = datetime('now'), updated_at = datetime('now')
-    WHERE id = ?
-  `).run(newAgentId, nextStage, request.id);
-
-  db.prepare(`
-    UPDATE escrow_transactions SET payee_id = ?, updated_at = datetime('now')
-    WHERE request_id = ? AND status IN ('initiated', 'held')
-  `).run(newAgentId, request.id);
-
-  writeAudit({
-    actor: req.user,
-    action: 'REQUEST_FORCE_REASSIGNED',
-    entityType: 'request',
-    entityId: request.ref_id,
-    details: { old_agent_id: oldAgentId, new_agent_id: newAgentId, new_agent_name: agent.name, reason },
-    req,
-  });
-
-  res.json({ ok: true, ref_id: request.ref_id, agent_id: newAgentId, agent_name: agent.name });
 });
 
 // Dispute refund desk
@@ -295,7 +430,8 @@ router.get('/disputes', (_req, res) => {
       s.name AS service_name,
       c.name AS citizen_name,
       a.name AS agent_name,
-      (SELECT status FROM escrow_transactions e WHERE e.request_id = r.id ORDER BY e.id DESC LIMIT 1) AS escrow_status
+      (SELECT status FROM escrow_transactions e WHERE e.request_id = r.id ORDER BY e.id DESC LIMIT 1) AS escrow_status,
+      (SELECT COALESCE(SUM(refund_amount_inr), 0) FROM escrow_transactions e WHERE e.request_id = r.id) AS escrow_refund_amount_inr
     FROM disputes d
     JOIN requests r ON r.id = d.request_id
     JOIN services s ON s.id = r.service_id
@@ -307,53 +443,101 @@ router.get('/disputes', (_req, res) => {
 });
 
 router.post('/disputes/:id/resolve', (req, res) => {
-  const dispute = db.prepare('SELECT * FROM disputes WHERE id = ?').get(req.params.id);
-  if (!dispute) return res.status(404).json({ error: 'Dispute not found.' });
-  if (!['open', 'under_review'].includes(dispute.status)) {
-    return res.status(409).json({ error: 'This dispute has already been resolved.' });
-  }
-
   const decision = req.body?.status;
   const note = String(req.body?.resolution_note || '').trim();
   if (!['resolved_refund', 'resolved_release', 'dismissed'].includes(decision)) {
     return res.status(400).json({ error: 'Invalid resolution decision.' });
   }
 
-  const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(dispute.request_id);
-  let refundAmount = 0;
+  try {
+    const out = withTransaction(() => {
+      const dispute = db.prepare('SELECT * FROM disputes WHERE id = ?').get(req.params.id);
+      if (!dispute) {
+        const e = new Error('Dispute not found.');
+        e.status = 404;
+        throw e;
+      }
+      if (!['open', 'under_review'].includes(dispute.status)) {
+        const e = new Error('This dispute has already been resolved.');
+        e.status = 409;
+        throw e;
+      }
 
-  if (decision === 'resolved_refund') {
-    const requestedRefund = req.body?.refund_amount_inr !== undefined ? Number(req.body.refund_amount_inr) : request.total_fee_inr;
-    refundAmount = Math.max(0, Math.min(Math.round(requestedRefund), request.total_fee_inr));
-    db.prepare(`
-      UPDATE escrow_transactions
-      SET status = 'refunded', notes = ?, updated_at = datetime('now')
-      WHERE request_id = ?
-    `).run(`Simulated refund of ₹${refundAmount}: ${note || 'Admin dispute resolution'}`, request.id);
-  } else if (decision === 'resolved_release') {
-    db.prepare(`
-      UPDATE escrow_transactions
-      SET status = 'released', notes = ?, updated_at = datetime('now')
-      WHERE request_id = ?
-    `).run(`Simulated escrow released after dispute review: ${note}`, request.id);
+      const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(dispute.request_id);
+      const escrowRows = db.prepare('SELECT * FROM escrow_transactions WHERE request_id = ?').all(request.id);
+      let refundAmount = 0;
+      let escrowStatusAfter = escrowRows[0]?.status || 'held';
+
+      if (decision === 'resolved_refund' || decision === 'resolved_release') {
+        if (escrowRows.some((e) => isFinalizedEscrow(e.status))) {
+          const e = new Error('Payment has already been finalized (released or refunded) and cannot be modified.');
+          e.status = 409;
+          throw e;
+        }
+      }
+
+      if (decision === 'resolved_refund') {
+        const rawRefund = req.body?.refund_amount_inr !== undefined ? Number(req.body.refund_amount_inr) : request.total_fee_inr;
+        if (!Number.isFinite(rawRefund) || rawRefund <= 0 || Math.round(rawRefund) > request.total_fee_inr) {
+          const e = new Error(`Refund amount must be between ₹1 and ₹${request.total_fee_inr}.`);
+          e.status = 400;
+          throw e;
+        }
+        refundAmount = Math.round(rawRefund);
+        const isPartial = refundAmount < request.total_fee_inr;
+        escrowStatusAfter = isPartial ? 'partially_refunded' : 'refunded';
+
+        const escrowNote = isPartial
+          ? `Simulated partial refund of ₹${refundAmount} (net remaining ₹${request.total_fee_inr - refundAmount}): ${note || 'Admin dispute resolution'}`
+          : `Simulated full refund of ₹${refundAmount}: ${note || 'Admin dispute resolution'}`;
+
+        db.prepare(`
+          UPDATE escrow_transactions
+          SET status = ?, refund_amount_inr = ?, notes = ?, updated_at = datetime('now')
+          WHERE request_id = ? AND status IN ('initiated', 'held')
+        `).run(escrowStatusAfter, refundAmount, escrowNote, request.id);
+      } else if (decision === 'resolved_release') {
+        escrowStatusAfter = 'released';
+        db.prepare(`
+          UPDATE escrow_transactions
+          SET status = 'released', notes = ?, updated_at = datetime('now')
+          WHERE request_id = ? AND status IN ('initiated', 'held')
+        `).run(`Simulated escrow released after dispute review: ${note}`, request.id);
+      }
+
+      db.prepare(`
+        UPDATE disputes
+        SET status = ?, resolution_note = ?, refund_amount_inr = ?, resolved_by = ?, resolved_at = datetime('now')
+        WHERE id = ?
+      `).run(decision, note, refundAmount, req.user.id, dispute.id);
+
+      writeAudit({
+        actor: req.user,
+        action: `DISPUTE_${decision.toUpperCase()}`,
+        entityType: 'dispute',
+        entityId: dispute.id,
+        details: { ref_id: request.ref_id, refund_amount_inr: refundAmount, escrow_status: escrowStatusAfter, note },
+        req,
+        strict: true,
+      });
+
+      createNotification({
+        userId: dispute.opened_by,
+        requestId: request.id,
+        type: 'dispute_resolved',
+        title: `Dispute resolved for ${request.ref_id}`,
+        message: decision === 'resolved_refund'
+          ? `Refund of ₹${refundAmount} approved (${escrowStatusAfter.replace('_', ' ')}).`
+          : `Resolution: ${decision.replace('_', ' ')}.`,
+      });
+
+      return { status: decision, refund_amount_inr: refundAmount, escrow_status: escrowStatusAfter };
+    });
+
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    return handleHttpError(res, err);
   }
-
-  db.prepare(`
-    UPDATE disputes
-    SET status = ?, resolution_note = ?, refund_amount_inr = ?, resolved_by = ?, resolved_at = datetime('now')
-    WHERE id = ?
-  `).run(decision, note, refundAmount, req.user.id, dispute.id);
-
-  writeAudit({
-    actor: req.user,
-    action: `DISPUTE_${decision.toUpperCase()}`,
-    entityType: 'dispute',
-    entityId: dispute.id,
-    details: { ref_id: request.ref_id, refund_amount_inr: refundAmount, note },
-    req,
-  });
-
-  res.json({ ok: true, status: decision, refund_amount_inr: refundAmount });
 });
 
 // Immutable audit log
@@ -399,7 +583,7 @@ router.get('/export/xlsx', (req, res) => {
   `).all();
 
   const escrows = db.prepare(`
-    SELECT e.reference_code, r.ref_id, e.status, e.govt_fee_inr, e.agent_fee_inr, e.amount_inr, e.notes, e.created_at
+    SELECT e.reference_code, r.ref_id, e.status, e.govt_fee_inr, e.agent_fee_inr, e.refund_amount_inr, e.amount_inr, e.notes, e.created_at
     FROM escrow_transactions e
     JOIN requests r ON r.id = e.request_id
     ORDER BY e.id DESC
@@ -443,8 +627,8 @@ router.get('/export/xlsx', (req, res) => {
     {
       name: 'Escrow Ledger',
       data: [
-        ['Escrow Ref', 'Request Ref', 'Status', 'Govt Fee (INR)', 'Agent Fee (INR)', 'Total (INR)', 'Notes', 'Created At'],
-        ...escrows.map((e) => [e.reference_code, e.ref_id, e.status, e.govt_fee_inr, e.agent_fee_inr, e.amount_inr, e.notes || '', e.created_at]),
+        ['Escrow Ref', 'Request Ref', 'Status', 'Govt Fee (INR)', 'Agent Fee (INR)', 'Refund (INR)', 'Total (INR)', 'Notes', 'Created At'],
+        ...escrows.map((e) => [e.reference_code, e.ref_id, e.status, e.govt_fee_inr, e.agent_fee_inr, e.refund_amount_inr || 0, e.amount_inr, e.notes || '', e.created_at]),
       ],
     },
     {

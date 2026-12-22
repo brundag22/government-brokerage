@@ -1,12 +1,25 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
-import { db } from '../db.js';
+import { db, withTransaction } from '../db.js';
 import { authenticate, signToken } from '../middleware/auth.js';
-import { writeAudit } from '../utils/audit.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
+import { writeAudit, notifyAdmins } from '../utils/audit.js';
 
 const router = Router();
 
-router.post('/register', (req, res) => {
+const authWindowMs = Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000);
+const loginLimiter = createRateLimiter({
+  windowMs: authWindowMs,
+  max: Number(process.env.LOGIN_RATE_LIMIT_MAX || 20),
+  message: 'Too many login attempts. Please wait before trying again.',
+});
+const registerLimiter = createRateLimiter({
+  windowMs: authWindowMs,
+  max: Number(process.env.REGISTER_RATE_LIMIT_MAX || 10),
+  message: 'Too many registration attempts. Please wait before trying again.',
+});
+
+router.post('/register', registerLimiter, (req, res) => {
   const name = String(req.body?.name || '').trim();
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
@@ -24,52 +37,73 @@ router.post('/register', (req, res) => {
     return res.status(400).json({ error: 'Password must be at least 6 characters.' });
   }
 
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-  if (existing) {
-    return res.status(409).json({ error: 'An account with this email already exists.' });
-  }
-
   const passwordHash = bcrypt.hashSync(password, 10);
-  const info = db.prepare(`
-    INSERT INTO users (name, email, password_hash, role, phone, district)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(name, email, passwordHash, role, phone, district);
 
-  const userId = info.lastInsertRowid;
+  let user;
+  try {
+    user = withTransaction(() => {
+      const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+      if (existing) {
+        const dup = new Error('An account with this email already exists.');
+        dup.status = 409;
+        throw dup;
+      }
 
-  if (role === 'agent') {
-    const licenseId = String(req.body?.license_id || `KA-FAC-${String(userId).padStart(4, '0')}`).trim();
-    const serviceAreas = String(req.body?.service_areas || district).trim();
-    const bio = String(req.body?.bio || '').trim();
-    db.prepare(`
-      INSERT INTO agent_profiles (user_id, license_id, district, service_areas, kyc_status, bio)
-      VALUES (?, ?, ?, ?, 'pending', ?)
-    `).run(userId, licenseId, district, serviceAreas, bio);
+      const info = db.prepare(`
+        INSERT INTO users (name, email, password_hash, role, phone, district)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(name, email, passwordHash, role, phone, district);
+
+      const userId = info.lastInsertRowid;
+
+      if (role === 'agent') {
+        const licenseId = String(req.body?.license_id || `KA-FAC-${String(userId).padStart(4, '0')}`).trim();
+        const serviceAreas = String(req.body?.service_areas || district).trim();
+        const bio = String(req.body?.bio || '').trim();
+        db.prepare(`
+          INSERT INTO agent_profiles (user_id, license_id, district, service_areas, kyc_status, bio)
+          VALUES (?, ?, ?, ?, 'pending', ?)
+        `).run(userId, licenseId, district, serviceAreas, bio);
+      }
+
+      const createdUser = db
+        .prepare('SELECT id, name, email, role, phone, district, is_active, created_at FROM users WHERE id = ?')
+        .get(userId);
+      if (role === 'agent') {
+        createdUser.agent_profile = db
+          .prepare('SELECT id, license_id, district, service_areas, kyc_status, kyc_notes, bio, avg_rating, completed_count, verified_at FROM agent_profiles WHERE user_id = ?')
+          .get(userId);
+        notifyAdmins({
+          type: 'kyc_submitted',
+          title: `New agent KYC pending: ${createdUser.name}`,
+          message: `License ${createdUser.agent_profile.license_id} (${district})`,
+        });
+      }
+
+      writeAudit({
+        actor: createdUser,
+        action: role === 'agent' ? 'AGENT_REGISTERED' : 'CITIZEN_REGISTERED',
+        entityType: 'user',
+        entityId: createdUser.id,
+        details: { email: createdUser.email, district },
+        req,
+        strict: true,
+      });
+
+      return createdUser;
+    });
+  } catch (err) {
+    if (err?.status === 409) {
+      return res.status(409).json({ error: err.message });
+    }
+    throw err;
   }
-
-  const user = db
-    .prepare('SELECT id, name, email, role, phone, district, is_active, created_at FROM users WHERE id = ?')
-    .get(userId);
-  if (role === 'agent') {
-    user.agent_profile = db
-      .prepare('SELECT id, license_id, district, service_areas, kyc_status, kyc_notes, bio, avg_rating, completed_count, verified_at FROM agent_profiles WHERE user_id = ?')
-      .get(userId);
-  }
-
-  writeAudit({
-    actor: user,
-    action: role === 'agent' ? 'AGENT_REGISTERED' : 'CITIZEN_REGISTERED',
-    entityType: 'user',
-    entityId: user.id,
-    details: { email: user.email, district },
-    req,
-  });
 
   const token = signToken(user);
   res.status(201).json({ token, user });
 });
 
-router.post('/login', (req, res) => {
+router.post('/login', loginLimiter, (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
 

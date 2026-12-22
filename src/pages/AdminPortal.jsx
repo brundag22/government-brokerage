@@ -5,10 +5,11 @@ import {
   History, RefreshCw, Plus, ArrowLeftRight, CheckCircle2, XCircle,
 } from 'lucide-react';
 import { apiRequest, downloadAdminExport } from '../lib/api.js';
-import { formatINR, formatDate, formatDateTime, STAGE_META } from '../lib/format.js';
-import { StageBadge, EscrowBadge, KycBadge } from '../components/StatusBadge.jsx';
+import { formatINR, formatDate, formatDateTime, STAGE_META, STAGES } from '../lib/format.js';
+import { StageBadge, EscrowBadge, KycBadge, SlaBadge } from '../components/StatusBadge.jsx';
 import { SkeletonTable } from '../components/Skeleton.jsx';
 import { Modal } from '../components/Modal.jsx';
+import { Pagination } from '../components/Pagination.jsx';
 
 export function AdminPortal({ theme, demoMode = false, onToast }) {
   const [tab, setTab] = useState('analytics');
@@ -16,9 +17,15 @@ export function AdminPortal({ theme, demoMode = false, onToast }) {
   const [servicesData, setServicesData] = useState({ categories: [], services: [] });
   const [agents, setAgents] = useState([]);
   const [requests, setRequests] = useState([]);
+  const [reqPagination, setReqPagination] = useState({ page: 1, limit: 15, total: 0, totalPages: 1 });
+  const [reqSearch, setReqSearch] = useState('');
+  const [reqStage, setReqStage] = useState('all');
+  const [reqOverdue, setReqOverdue] = useState(false);
+  const [reqPage, setReqPage] = useState(1);
   const [disputes, setDisputes] = useState([]);
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [busy, setBusy] = useState(false);
 
   // Filters
@@ -61,12 +68,21 @@ export function AdminPortal({ theme, demoMode = false, onToast }) {
 
   const loadAll = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     try {
+      const rqParams = new URLSearchParams({
+        page: String(reqPage),
+        limit: '15',
+        stage: reqStage,
+      });
+      if (reqSearch.trim()) rqParams.set('q', reqSearch.trim());
+      if (reqOverdue) rqParams.set('overdue', 'true');
+
       const [an, sv, ag, rq, dp, lg] = await Promise.all([
         apiRequest('/api/admin/analytics'),
         apiRequest('/api/admin/services'),
         apiRequest('/api/admin/agents'),
-        apiRequest('/api/requests'),
+        apiRequest(`/api/requests?${rqParams.toString()}`),
         apiRequest('/api/admin/disputes'),
         apiRequest(`/api/admin/audit-logs?role=${encodeURIComponent(auditRole)}&q=${encodeURIComponent(auditSearch)}`),
       ]);
@@ -74,14 +90,16 @@ export function AdminPortal({ theme, demoMode = false, onToast }) {
       setServicesData(sv);
       setAgents(ag.agents || []);
       setRequests(rq.requests || []);
+      setReqPagination(rq.pagination || { page: 1, limit: 15, total: (rq.requests || []).length, totalPages: 1 });
       setDisputes(dp.disputes || []);
       setLogs(lg.logs || []);
     } catch (err) {
+      setLoadError(err.message || 'Could not load admin dashboard.');
       onToast(err.message, 'error');
     } finally {
       setLoading(false);
     }
-  }, [auditRole, auditSearch, onToast]);
+  }, [auditRole, auditSearch, reqPage, reqStage, reqSearch, reqOverdue, onToast]);
 
   useEffect(() => {
     loadAll();
@@ -592,7 +610,41 @@ export function AdminPortal({ theme, demoMode = false, onToast }) {
           </div>
 
           <div className="stack-sm">
-            <h3 style={{ fontSize: 16 }}>Active Requests — Force Reassign</h3>
+            <div className="row-between">
+              <h3 style={{ fontSize: 16 }}>Requests — Force Reassign</h3>
+              <div className="filter-bar">
+                <input
+                  className="input"
+                  style={{ width: 220 }}
+                  placeholder="Search ref ID, service, district..."
+                  value={reqSearch}
+                  onChange={(e) => { setReqSearch(e.target.value); setReqPage(1); }}
+                  aria-label="Search requests"
+                />
+                <select
+                  className="select"
+                  style={{ width: 'auto', minWidth: 155 }}
+                  value={reqStage}
+                  onChange={(e) => { setReqStage(e.target.value); setReqPage(1); }}
+                  aria-label="Filter by stage"
+                >
+                  <option value="all">All Stages</option>
+                  {STAGES.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
+                </select>
+                <label className="row text-xs text-secondary" style={{ cursor: 'pointer' }}>
+                  <input type="checkbox" checked={reqOverdue} onChange={(e) => { setReqOverdue(e.target.checked); setReqPage(1); }} />
+                  Overdue only
+                </label>
+              </div>
+            </div>
+            {loadError && (
+              <div className="error-state" role="alert">
+                <span className="text-sm">{loadError}</span>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={loadAll}>
+                  <RefreshCw size={13} /> Retry
+                </button>
+              </div>
+            )}
             <div className="table-wrap">
               <table className="table">
                 <thead>
@@ -600,30 +652,34 @@ export function AdminPortal({ theme, demoMode = false, onToast }) {
                     <th>Ref ID</th>
                     <th>Service</th>
                     <th>Stage</th>
+                    <th>SLA</th>
                     <th>Current Agent</th>
                     <th>District</th>
                     <th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {requests.filter((r) => r.stage !== 'completed').map((r) => (
+                  {requests.length === 0 ? (
+                    <tr><td colSpan={7} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 24 }}>No requests match your filters.</td></tr>
+                  ) : requests.map((r) => (
                     <tr key={r.id}>
                       <td className="mono text-xs" style={{ color: 'var(--accent-teal-hover)' }}>{r.ref_id}</td>
                       <td>{r.service_name}</td>
                       <td><StageBadge stage={r.stage} /></td>
+                      <td><SlaBadge slaDueAt={r.sla_due_at} stage={r.stage} /></td>
                       <td>{r.agent_name || 'Unassigned'}</td>
                       <td>{r.district}</td>
                       <td>
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
-                          disabled={verifiedAgents.length === 0}
+                          disabled={verifiedAgents.length === 0 || r.stage === 'completed'}
                           onClick={() => {
                             setReassignReq(r);
                             setReassignAgentId(verifiedAgents[0]?.user_id || '');
                           }}
                         >
-                          <ArrowLeftRight size={13} /> Reassign
+                          <ArrowLeftRight size={13} /> {r.stage === 'completed' ? 'Locked' : 'Reassign'}
                         </button>
                       </td>
                     </tr>
@@ -631,6 +687,12 @@ export function AdminPortal({ theme, demoMode = false, onToast }) {
                 </tbody>
               </table>
             </div>
+            <Pagination
+              page={reqPagination.page}
+              totalPages={reqPagination.totalPages}
+              total={reqPagination.total}
+              onPageChange={(p) => setReqPage(p)}
+            />
           </div>
         </div>
       )}

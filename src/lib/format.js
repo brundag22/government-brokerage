@@ -93,6 +93,7 @@ export function escrowBadgeClass(status) {
     case 'released': return 'badge-ok';
     case 'held': return 'badge-blue';
     case 'refunded': return 'badge-danger';
+    case 'partially_refunded': return 'badge-warn';
     default: return 'badge-warn';
   }
 }

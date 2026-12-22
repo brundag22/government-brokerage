@@ -102,6 +102,7 @@ export function initDatabase() {
       is_required INTEGER NOT NULL DEFAULT 1,
       accepted_formats TEXT NOT NULL DEFAULT 'pdf,jpg,jpeg,png,webp',
       sort_order INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
       FOREIGN KEY (service_id) REFERENCES services(id) ON DELETE CASCADE
     );
 
@@ -182,7 +183,8 @@ export function initDatabase() {
       amount_inr INTEGER NOT NULL CHECK (amount_inr >= 0),
       govt_fee_inr INTEGER NOT NULL CHECK (govt_fee_inr >= 0),
       agent_fee_inr INTEGER NOT NULL CHECK (agent_fee_inr >= 0),
-      status TEXT NOT NULL DEFAULT 'initiated' CHECK (status IN ('initiated', 'held', 'released', 'refunded')),
+      refund_amount_inr INTEGER NOT NULL DEFAULT 0 CHECK (refund_amount_inr >= 0),
+      status TEXT NOT NULL DEFAULT 'initiated' CHECK (status IN ('initiated', 'held', 'released', 'refunded', 'partially_refunded')),
       reference_code TEXT NOT NULL UNIQUE,
       notes TEXT DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -239,6 +241,20 @@ export function initDatabase() {
       FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE SET NULL
     );
 
+    -- 12. notifications (Phase 2 in-app notifications & SLA alerts)
+    CREATE TABLE IF NOT EXISTS notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      request_id INTEGER,
+      type TEXT NOT NULL,
+      title TEXT NOT NULL,
+      message TEXT DEFAULT '',
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (request_id) REFERENCES requests(id) ON DELETE CASCADE
+    );
+
     -- Indexes for performance
     CREATE INDEX IF NOT EXISTS idx_requests_citizen ON requests(citizen_id);
     CREATE INDEX IF NOT EXISTS idx_requests_agent ON requests(agent_id);
@@ -249,7 +265,81 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_disputes_status ON disputes(status);
     CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, is_read, created_at DESC);
   `);
+
+  runMigrations();
+}
+
+function runMigrations() {
+  // 1. Ensure service_checklist_items has is_active
+  const chkCols = db.prepare('PRAGMA table_info(service_checklist_items)').all().map((c) => c.name);
+  if (!chkCols.includes('is_active')) {
+    db.exec('ALTER TABLE service_checklist_items ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1;');
+  }
+
+  // 2. Ensure escrow_transactions has refund_amount_inr and partially_refunded CHECK constraint
+  const escRow = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'escrow_transactions'").get();
+  const escSql = escRow?.sql || '';
+  if (!escSql.includes('partially_refunded') || !escSql.includes('refund_amount_inr')) {
+    const hasRefundCol = db.prepare('PRAGMA table_info(escrow_transactions)').all().some((c) => c.name === 'refund_amount_inr');
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      db.exec('BEGIN IMMEDIATE;');
+      db.exec(`
+        CREATE TABLE escrow_transactions_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          request_id INTEGER NOT NULL,
+          payer_id INTEGER NOT NULL,
+          payee_id INTEGER,
+          amount_inr INTEGER NOT NULL CHECK (amount_inr >= 0),
+          govt_fee_inr INTEGER NOT NULL CHECK (govt_fee_inr >= 0),
+          agent_fee_inr INTEGER NOT NULL CHECK (agent_fee_inr >= 0),
+          refund_amount_inr INTEGER NOT NULL DEFAULT 0 CHECK (refund_amount_inr >= 0),
+          status TEXT NOT NULL DEFAULT 'initiated' CHECK (status IN ('initiated', 'held', 'released', 'refunded', 'partially_refunded')),
+          reference_code TEXT NOT NULL UNIQUE,
+          notes TEXT DEFAULT '',
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          FOREIGN KEY (request_id) REFERENCES requests(id) ON DELETE CASCADE,
+          FOREIGN KEY (payer_id) REFERENCES users(id) ON DELETE RESTRICT,
+          FOREIGN KEY (payee_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+      `);
+      db.exec(`
+        INSERT INTO escrow_transactions_new (
+          id, request_id, payer_id, payee_id, amount_inr, govt_fee_inr, agent_fee_inr,
+          refund_amount_inr, status, reference_code, notes, created_at, updated_at
+        )
+        SELECT
+          id, request_id, payer_id, payee_id, amount_inr, govt_fee_inr, agent_fee_inr,
+          ${hasRefundCol ? 'refund_amount_inr' : 'CASE WHEN status = \'refunded\' THEN amount_inr ELSE 0 END'},
+          status, reference_code, notes, created_at, updated_at
+        FROM escrow_transactions;
+      `);
+      db.exec('DROP TABLE escrow_transactions;');
+      db.exec('ALTER TABLE escrow_transactions_new RENAME TO escrow_transactions;');
+      db.exec('CREATE INDEX IF NOT EXISTS idx_escrow_req ON escrow_transactions(request_id);');
+      db.exec('COMMIT;');
+    } catch (err) {
+      try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+}
+
+export function withTransaction(fn) {
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const result = fn();
+    db.exec('COMMIT;');
+    return result;
+  } catch (err) {
+    try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 export function generateRefId() {

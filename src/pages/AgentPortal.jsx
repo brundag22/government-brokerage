@@ -10,6 +10,7 @@ import { StageTracker } from '../components/StageTracker.jsx';
 import { SkeletonTable } from '../components/Skeleton.jsx';
 import { Modal } from '../components/Modal.jsx';
 import { DocWorkbench } from '../components/DocWorkbench.jsx';
+import { Pagination } from '../components/Pagination.jsx';
 
 const KANBAN_STAGES = ['assigned', 'doc_review', 'action_required', 'govt_processing', 'issued'];
 
@@ -21,8 +22,14 @@ export function AgentPortal({ user, onUserRefresh, onToast }) {
   const [queueView, setQueueView] = useState('kanban');
   const [marketplace, setMarketplace] = useState([]);
   const [queue, setQueue] = useState([]);
+  const [queuePagination, setQueuePagination] = useState({ page: 1, limit: 10, total: 0, totalPages: 1 });
+  const [queueSearch, setQueueSearch] = useState('');
+  const [queueStage, setQueueStage] = useState('all');
+  const [queueOverdue, setQueueOverdue] = useState(false);
+  const [queuePage, setQueuePage] = useState(1);
   const [earnings, setEarnings] = useState({ summary: {}, ledger: [], profile: {} });
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [districtFilter, setDistrictFilter] = useState('all');
 
   const [activeReq, setActiveReq] = useState(null);
@@ -40,23 +47,34 @@ export function AgentPortal({ user, onUserRefresh, onToast }) {
 
   const loadAll = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const earnData = await apiRequest('/api/agent/earnings');
       setEarnings(earnData);
       if (isVerified) {
+        const qs = new URLSearchParams({
+          page: queueView === 'list' ? String(queuePage) : '1',
+          limit: queueView === 'list' ? '10' : '100',
+          stage: queueStage,
+        });
+        if (queueSearch.trim()) qs.set('q', queueSearch.trim());
+        if (queueOverdue) qs.set('overdue', 'true');
+
         const [mkt, q] = await Promise.all([
           apiRequest(`/api/agent/marketplace?district=${encodeURIComponent(districtFilter)}`),
-          apiRequest('/api/requests'),
+          apiRequest(`/api/requests?${qs.toString()}`),
         ]);
         setMarketplace(mkt.requests || []);
         setQueue(q.requests || []);
+        setQueuePagination(q.pagination || { page: 1, limit: 10, total: (q.requests || []).length, totalPages: 1 });
       }
     } catch (err) {
+      setLoadError(err.message || 'Could not load agent workspace.');
       onToast(err.message, 'error');
     } finally {
       setLoading(false);
     }
-  }, [isVerified, districtFilter, onToast]);
+  }, [isVerified, districtFilter, queueView, queuePage, queueStage, queueSearch, queueOverdue, onToast]);
 
   useEffect(() => {
     loadAll();
@@ -132,11 +150,15 @@ export function AgentPortal({ user, onUserRefresh, onToast }) {
   const handleIssueCert = async (e) => {
     e.preventDefault();
     if (!activeReq || !certNumber.trim()) return;
+    if (!certFile) {
+      onToast('Please attach the issued certificate PDF or image file before issuing.', 'error');
+      return;
+    }
     setBusy(true);
     try {
       const fd = new FormData();
       fd.append('certificate_number', certNumber.trim());
-      if (certFile) fd.append('certificate', certFile);
+      fd.append('certificate', certFile);
       const data = await apiRequest(`/api/requests/${activeReq.id}/issue`, {
         method: 'POST',
         body: fd,
@@ -227,19 +249,61 @@ export function AgentPortal({ user, onUserRefresh, onToast }) {
       {/* TAB: SLA QUEUE */}
       {tab === 'queue' && isVerified && (
         <div className="stack">
-          <div className="row-between">
+          <div className="row-between" style={{ gap: 10 }}>
             <div className="row">
               <button type="button" className={`btn btn-sm ${queueView === 'kanban' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setQueueView('kanban')}>
                 <Kanban size={13} /> Kanban
               </button>
-              <button type="button" className={`btn btn-sm ${queueView === 'list' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setQueueView('list')}>
+              <button type="button" className={`btn btn-sm ${queueView === 'list' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => { setQueueView('list'); setQueuePage(1); }}>
                 <List size={13} /> List
               </button>
             </div>
+            <div className="filter-bar">
+              <input
+                className="input"
+                style={{ width: 220 }}
+                placeholder="Search ref ID, service, district..."
+                value={queueSearch}
+                onChange={(e) => { setQueueSearch(e.target.value); setQueuePage(1); }}
+                aria-label="Search assigned queue"
+              />
+              <select
+                className="select"
+                style={{ width: 'auto', minWidth: 155 }}
+                value={queueStage}
+                onChange={(e) => { setQueueStage(e.target.value); setQueuePage(1); }}
+                aria-label="Filter queue by stage"
+              >
+                <option value="all">All Stages</option>
+                {STAGES.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
+              </select>
+              <label className="row text-xs text-secondary" style={{ cursor: 'pointer' }}>
+                <input type="checkbox" checked={queueOverdue} onChange={(e) => { setQueueOverdue(e.target.checked); setQueuePage(1); }} />
+                Overdue only
+              </label>
+            </div>
           </div>
 
+          {loadError && (
+            <div className="error-state" role="alert">
+              <span className="text-sm">{loadError}</span>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={loadAll}>
+                <RefreshCw size={13} /> Retry
+              </button>
+            </div>
+          )}
+
           {loading ? <SkeletonTable rows={4} /> : queue.length === 0 ? (
-            <div className="empty-state">No assigned requests yet. Claim one from the Open Marketplace.</div>
+            <div className="empty-state stack-sm">
+              <div>{queueSearch || queueStage !== 'all' || queueOverdue ? 'No queue items match your filters.' : 'No assigned requests yet. Claim one from the Open Marketplace.'}</div>
+              {(queueSearch || queueStage !== 'all' || queueOverdue) && (
+                <div>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setQueueSearch(''); setQueueStage('all'); setQueueOverdue(false); setQueuePage(1); }}>
+                    Clear Filters
+                  </button>
+                </div>
+              )}
+            </div>
           ) : queueView === 'kanban' ? (
             <div className="kanban">
               {KANBAN_STAGES.map((stageKey) => {
@@ -267,39 +331,47 @@ export function AgentPortal({ user, onUserRefresh, onToast }) {
               })}
             </div>
           ) : (
-            <div className="table-wrap">
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>Ref ID</th>
-                    <th>Service</th>
-                    <th>Stage</th>
-                    <th>SLA Timer</th>
-                    <th>Agent Fee</th>
-                    <th>Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {queue.map((r) => (
-                    <tr key={r.id}>
-                      <td className="mono" style={{ color: 'var(--accent-teal-hover)', fontWeight: 600 }}>{r.ref_id}</td>
-                      <td>
-                        <div>{r.service_name}</div>
-                        <div className="text-xs text-muted">{r.district}</div>
-                      </td>
-                      <td><StageBadge stage={r.stage} /></td>
-                      <td><SlaBadge slaDueAt={r.sla_due_at} stage={r.stage} /></td>
-                      <td className="mono">{formatINR(r.agent_fee_inr)}</td>
-                      <td>
-                        <button type="button" className="btn btn-primary btn-sm" onClick={() => openWorkbench(r.id)}>
-                          <Eye size={13} /> Workbench
-                        </button>
-                      </td>
+            <>
+              <div className="table-wrap">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Ref ID</th>
+                      <th>Service</th>
+                      <th>Stage</th>
+                      <th>SLA Timer</th>
+                      <th>Agent Fee</th>
+                      <th>Action</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {queue.map((r) => (
+                      <tr key={r.id}>
+                        <td className="mono" style={{ color: 'var(--accent-teal-hover)', fontWeight: 600 }}>{r.ref_id}</td>
+                        <td>
+                          <div>{r.service_name}</div>
+                          <div className="text-xs text-muted">{r.district}</div>
+                        </td>
+                        <td><StageBadge stage={r.stage} /></td>
+                        <td><SlaBadge slaDueAt={r.sla_due_at} stage={r.stage} /></td>
+                        <td className="mono">{formatINR(r.agent_fee_inr)}</td>
+                        <td>
+                          <button type="button" className="btn btn-primary btn-sm" onClick={() => openWorkbench(r.id)}>
+                            <Eye size={13} /> Workbench
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <Pagination
+                page={queuePagination.page}
+                totalPages={queuePagination.totalPages}
+                total={queuePagination.total}
+                onPageChange={(p) => setQueuePage(p)}
+              />
+            </>
           )}
         </div>
       )}

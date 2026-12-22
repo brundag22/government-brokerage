@@ -4,21 +4,28 @@ import {
   Download, Wallet, Layers, Eye, RefreshCw, ArrowRight, ArrowLeft, Lock,
 } from 'lucide-react';
 import { apiRequest, fetchCertificatePreviewUrl } from '../lib/api.js';
-import { KARNATAKA_DISTRICTS, formatINR, formatDate, formatDateTime } from '../lib/format.js';
+import { KARNATAKA_DISTRICTS, formatINR, formatDate, formatDateTime, STAGES } from '../lib/format.js';
 import { StageBadge, EscrowBadge, DocStatusBadge, SlaBadge } from '../components/StatusBadge.jsx';
 import { StageTracker } from '../components/StageTracker.jsx';
 import { SkeletonCards, SkeletonTable } from '../components/Skeleton.jsx';
 import { Modal } from '../components/Modal.jsx';
 import { ReceiptModal } from '../components/ReceiptModal.jsx';
 import { DocWorkbench } from '../components/DocWorkbench.jsx';
+import { Pagination } from '../components/Pagination.jsx';
 
 export function CitizenPortal({ user, onToast }) {
   const [tab, setTab] = useState('requests');
   const [categories, setCategories] = useState([]);
   const [services, setServices] = useState([]);
   const [requests, setRequests] = useState([]);
+  const [reqPagination, setReqPagination] = useState({ page: 1, limit: 10, total: 0, totalPages: 1 });
+  const [reqSearch, setReqSearch] = useState('');
+  const [reqStage, setReqStage] = useState('all');
+  const [reqOverdue, setReqOverdue] = useState(false);
+  const [reqPage, setReqPage] = useState(1);
   const [ledger, setLedger] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [catFilter, setCatFilter] = useState('all');
   const [searchQ, setSearchQ] = useState('');
 
@@ -49,23 +56,34 @@ export function CitizenPortal({ user, onToast }) {
 
   const loadAll = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     try {
+      const qs = new URLSearchParams({
+        page: String(reqPage),
+        limit: '10',
+        stage: reqStage,
+      });
+      if (reqSearch.trim()) qs.set('q', reqSearch.trim());
+      if (reqOverdue) qs.set('overdue', 'true');
+
       const [catData, svcData, reqData, ledData] = await Promise.all([
         apiRequest('/api/catalog/categories'),
         apiRequest('/api/catalog/services'),
-        apiRequest('/api/requests'),
+        apiRequest(`/api/requests?${qs.toString()}`),
         apiRequest('/api/requests/ledger/mine'),
       ]);
       setCategories(catData.categories || []);
       setServices(svcData.services || []);
       setRequests(reqData.requests || []);
+      setReqPagination(reqData.pagination || { page: 1, limit: 10, total: (reqData.requests || []).length, totalPages: 1 });
       setLedger(ledData.transactions || []);
     } catch (err) {
+      setLoadError(err.message || 'Could not load portal data.');
       onToast(err.message, 'error');
     } finally {
       setLoading(false);
     }
-  }, [onToast]);
+  }, [onToast, reqPage, reqStage, reqSearch, reqOverdue]);
 
   useEffect(() => {
     loadAll();
@@ -283,64 +301,118 @@ export function CitizenPortal({ user, onToast }) {
 
       {/* TAB: MY REQUESTS */}
       {tab === 'requests' && (
-        loading ? <SkeletonTable rows={4} /> : requests.length === 0 ? (
-          <div className="empty-state stack-sm">
-            <div>You have not submitted any certificate requests yet.</div>
-            <div>
-              <button type="button" className="btn btn-primary btn-sm" onClick={() => setTab('catalog')}>
-                Browse Fee-Capped Catalog
+        <div className="stack">
+          <div className="filter-bar">
+            <input
+              className="input"
+              style={{ flex: '1 1 220px', maxWidth: 320 }}
+              placeholder="Search ref ID, service, district..."
+              value={reqSearch}
+              onChange={(e) => { setReqSearch(e.target.value); setReqPage(1); }}
+              aria-label="Search requests"
+            />
+            <select
+              className="select"
+              style={{ width: 'auto', minWidth: 165 }}
+              value={reqStage}
+              onChange={(e) => { setReqStage(e.target.value); setReqPage(1); }}
+              aria-label="Filter by stage"
+            >
+              <option value="all">All Stages</option>
+              {STAGES.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
+            </select>
+            <label className="row text-xs text-secondary" style={{ cursor: 'pointer', padding: '0 6px' }}>
+              <input
+                type="checkbox"
+                checked={reqOverdue}
+                onChange={(e) => { setReqOverdue(e.target.checked); setReqPage(1); }}
+              />
+              Overdue SLA only
+            </label>
+          </div>
+
+          {loadError && (
+            <div className="error-state" role="alert">
+              <span className="text-sm">{loadError}</span>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={loadAll}>
+                <RefreshCw size={13} /> Retry
               </button>
             </div>
-          </div>
-        ) : (
-          <div className="table-wrap">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>Ref ID</th>
-                  <th>Service</th>
-                  <th>Stage</th>
-                  <th>SLA Timer</th>
-                  <th>Escrow</th>
-                  <th>Total Fee</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {requests.map((r) => (
-                  <tr key={r.id}>
-                    <td>
-                      <span className="mono" style={{ fontWeight: 600, color: 'var(--accent-teal-hover)' }}>{r.ref_id}</span>
-                      {r.flagged_doc_count > 0 && (
-                        <div className="text-xs" style={{ color: 'var(--status-warn)', marginTop: 2 }}>
-                          {r.flagged_doc_count} file flagged
-                        </div>
-                      )}
-                    </td>
-                    <td>
-                      <div style={{ fontWeight: 500 }}>{r.service_name}</div>
-                      <div className="text-xs text-muted">{r.district}</div>
-                    </td>
-                    <td><StageBadge stage={r.stage} /></td>
-                    <td><SlaBadge slaDueAt={r.sla_due_at} stage={r.stage} /></td>
-                    <td><EscrowBadge status={r.escrow_status} /></td>
-                    <td className="mono">{formatINR(r.total_fee_inr)}</td>
-                    <td>
-                      <div className="row" style={{ gap: 6 }}>
-                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => openRequestDetail(r.id)}>
-                          <Eye size={13} /> Open
-                        </button>
-                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => setReceiptReq(r)} title="Print QR Receipt">
-                          <Receipt size={13} />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )
+          )}
+
+          {loading ? <SkeletonTable rows={4} /> : requests.length === 0 ? (
+            <div className="empty-state stack-sm">
+              <div>{reqSearch || reqStage !== 'all' || reqOverdue ? 'No requests match your current filters.' : 'You have not submitted any certificate requests yet.'}</div>
+              <div className="row" style={{ justifyContent: 'center' }}>
+                {(reqSearch || reqStage !== 'all' || reqOverdue) ? (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setReqSearch(''); setReqStage('all'); setReqOverdue(false); setReqPage(1); }}>
+                    Clear Filters
+                  </button>
+                ) : (
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => setTab('catalog')}>
+                    Browse Fee-Capped Catalog
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="table-wrap">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Ref ID</th>
+                      <th>Service</th>
+                      <th>Stage</th>
+                      <th>SLA Timer</th>
+                      <th>Escrow</th>
+                      <th>Total Fee</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {requests.map((r) => (
+                      <tr key={r.id}>
+                        <td>
+                          <span className="mono" style={{ fontWeight: 600, color: 'var(--accent-teal-hover)' }}>{r.ref_id}</span>
+                          {r.flagged_doc_count > 0 && (
+                            <div className="text-xs" style={{ color: 'var(--status-warn)', marginTop: 2 }}>
+                              {r.flagged_doc_count} file flagged
+                            </div>
+                          )}
+                        </td>
+                        <td>
+                          <div style={{ fontWeight: 500 }}>{r.service_name}</div>
+                          <div className="text-xs text-muted">{r.district}</div>
+                        </td>
+                        <td><StageBadge stage={r.stage} /></td>
+                        <td><SlaBadge slaDueAt={r.sla_due_at} stage={r.stage} /></td>
+                        <td><EscrowBadge status={r.escrow_status} /></td>
+                        <td className="mono">{formatINR(r.total_fee_inr)}</td>
+                        <td>
+                          <div className="row" style={{ gap: 6 }}>
+                            <button type="button" className="btn btn-secondary btn-sm" onClick={() => openRequestDetail(r.id)}>
+                              <Eye size={13} /> Open
+                            </button>
+                            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setReceiptReq(r)} title="Print QR Receipt">
+                              <Receipt size={13} />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <Pagination
+                page={reqPagination.page}
+                totalPages={reqPagination.totalPages}
+                total={reqPagination.total}
+                onPageChange={(p) => setReqPage(p)}
+              />
+            </>
+          )}
+        </div>
       )}
 
       {/* TAB: FEE-CAPPED CATALOG */}

@@ -941,3 +941,84 @@ textarea {
     display: none !important;
   }
 }
+
+/* ===== Notifications Popover & Error Banner ===== */
+.notif-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(360px, calc(100vw - 24px));
+  z-index: 90;
+  overflow: hidden;
+}
+
+.notif-body {
+  max-height: 400px;
+  overflow-y: auto;
+}
+
+.notif-section {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.notif-section + .notif-section {
+  border-top: 1px solid var(--border-hairline);
+}
+
+.notif-item {
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-hairline);
+  background: var(--glass-input);
+  cursor: pointer;
+}
+
+.notif-item.unread {
+  border-color: rgba(13, 148, 136, 0.45);
+  background: var(--accent-teal-soft);
+}
+
+.notif-item.overdue {
+  border-color: rgba(244, 63, 94, 0.45);
+  background: var(--status-danger-soft);
+  cursor: default;
+}
+
+.error-state {
+  padding: 18px;
+  border-radius: 12px;
+  border: 1px solid rgba(244, 63, 94, 0.4);
+  background: var(--status-danger-soft);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  color: var(--text-primary);
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .filter-bar .input,
+  .filter-bar .select {
+    flex: 1 1 100%;
+    min-width: 0 !important;
+    max-width: 100% !important;
+  }
+  .notif-popover {
+    position: fixed;
+    top: 66px;
+    left: 12px;
+    right: 12px;
+    width: auto;
+  }
+}

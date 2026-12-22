@@ -3,14 +3,73 @@ import { generateQrSvg } from './qr.js';
 
 const STORAGE_KEY = 'govbridge_demo_db_v1';
 
+const STAGE_TRANSITIONS = {
+  submitted: ['assigned'],
+  assigned: ['doc_review', 'action_required'],
+  doc_review: ['action_required', 'govt_processing'],
+  action_required: ['doc_review'],
+  govt_processing: ['govt_processing', 'issued'],
+  issued: ['completed'],
+  completed: [],
+};
+
+const canTransitionStage = (from, to) => Boolean(STAGE_TRANSITIONS[from]?.includes(to));
+const isUploadLocked = (stage) => stage === 'issued' || stage === 'completed';
+const isReviewAllowed = (stage) => ['assigned', 'doc_review', 'action_required'].includes(stage);
+const isFinalizedEscrow = (status) => ['released', 'refunded', 'partially_refunded'].includes(status);
+
+const ALLOWED_MIMES = new Set(['application/pdf', 'image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+
+async function validateDemoFileSignature(file) {
+  if (!file) return { valid: false, error: 'Please attach a valid PDF or image file (max 5 MB).' };
+  if (file.size > 5 * 1024 * 1024) return { valid: false, error: 'File exceeds the 5 MB upload limit.' };
+  const mime = file.type === 'image/jpg' ? 'image/jpeg' : file.type;
+  if (!ALLOWED_MIMES.has(mime)) {
+    return { valid: false, error: 'Only PDF, JPEG, PNG, and WebP files up to 5 MB are allowed.' };
+  }
+  if (typeof file.arrayBuffer === 'function') {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const isPdf = bytes.length >= 5 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d;
+    const isJpeg = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    const isPng = bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a;
+    const isWebp = bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+    const match =
+      (mime === 'application/pdf' && isPdf) ||
+      (mime === 'image/jpeg' && isJpeg) ||
+      (mime === 'image/png' && isPng) ||
+      (mime === 'image/webp' && isWebp);
+    if (!match) {
+      return { valid: false, error: 'File content does not match a valid PDF, JPEG, PNG, or WebP signature.' };
+    }
+  }
+  return { valid: true, detectedMime: mime };
+}
+
+function normalizeDb(db) {
+  if (!Array.isArray(db.notifications)) db.notifications = [];
+  if (Array.isArray(db.service_checklist_items)) {
+    db.service_checklist_items.forEach((c) => {
+      if (c.is_active === undefined) c.is_active = 1;
+    });
+  }
+  if (Array.isArray(db.escrow_transactions)) {
+    db.escrow_transactions.forEach((e) => {
+      if (e.refund_amount_inr === undefined) {
+        e.refund_amount_inr = e.status === 'refunded' ? Number(e.amount_inr || 0) : 0;
+      }
+    });
+  }
+  return db;
+}
+
 function loadDb() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw);
+    if (raw) return normalizeDb(JSON.parse(raw));
   } catch {
     // ignore corrupt storage
   }
-  const seed = buildDemoSeed();
+  const seed = normalizeDb(buildDemoSeed());
   saveDb(seed);
   return seed;
 }
@@ -24,7 +83,7 @@ function saveDb(db) {
 }
 
 export function resetDemoDb() {
-  const seed = buildDemoSeed();
+  const seed = normalizeDb(buildDemoSeed());
   saveDb(seed);
   return seed;
 }
@@ -54,6 +113,26 @@ function audit(db, actor, action, entity_type, entity_id, details = {}) {
   });
 }
 
+function notify(db, { userId, requestId = null, type, title, message = '' }) {
+  if (!userId || !title) return;
+  db.notifications.unshift({
+    id: nextId(db.notifications),
+    user_id: userId,
+    request_id: requestId,
+    type,
+    title,
+    message,
+    is_read: 0,
+    created_at: new Date().toISOString(),
+  });
+}
+
+function notifyAdmins(db, { requestId = null, type, title, message = '' }) {
+  db.users
+    .filter((u) => u.role === 'admin' && u.is_active)
+    .forEach((a) => notify(db, { userId: a.id, requestId, type, title, message }));
+}
+
 function sanitizeUser(db, u) {
   if (!u) return null;
   const out = {
@@ -81,12 +160,17 @@ function hydrateRequest(db, r) {
   const documents = db.request_documents
     .filter((d) => d.request_id === r.id)
     .sort((a, b) => a.doc_type.localeCompare(b.doc_type) || b.version - a.version)
-    .map((d) => ({
-      ...d,
-      checklist_label: db.service_checklist_items.find((ci) => ci.id === d.checklist_item_id)?.label || d.doc_type,
-      uploaded_by_name: db.users.find((u) => u.id === d.uploaded_by)?.name || '',
-      reviewed_by_name: db.users.find((u) => u.id === d.reviewed_by)?.name || '',
-    }));
+    .map((d) => {
+      const ci = db.service_checklist_items.find((x) => x.id === d.checklist_item_id);
+      return {
+        ...d,
+        checklist_label: ci?.label || d.doc_type,
+        checklist_is_required: ci?.is_required ?? 0,
+        checklist_is_active: ci?.is_active ?? 1,
+        uploaded_by_name: db.users.find((u) => u.id === d.uploaded_by)?.name || '',
+        reviewed_by_name: db.users.find((u) => u.id === d.reviewed_by)?.name || '',
+      };
+    });
   const escrow_transactions = db.escrow_transactions
     .filter((e) => e.request_id === r.id)
     .sort((a, b) => b.id - a.id);
@@ -100,7 +184,7 @@ function hydrateRequest(db, r) {
       resolved_by_name: db.users.find((u) => u.id === dp.resolved_by)?.name || '',
     }));
   const checklist = db.service_checklist_items
-    .filter((c) => c.service_id === r.service_id)
+    .filter((c) => c.service_id === r.service_id && c.is_active !== 0)
     .sort((a, b) => a.sort_order - b.sort_order);
 
   return {
@@ -117,6 +201,7 @@ function hydrateRequest(db, r) {
     agent_license_id: agentProf?.license_id || '',
     agent_avg_rating: agentProf?.avg_rating || 0,
     escrow_status: escrow_transactions[0]?.status || 'initiated',
+    refund_amount_inr: escrow_transactions.reduce((sum, e) => sum + Number(e.refund_amount_inr || 0), 0),
     flagged_doc_count: documents.filter((d) => d.is_latest && d.status === 'flagged').length,
     doc_count: documents.filter((d) => d.is_latest).length,
     open_dispute_count: disputes.filter((d) => ['open', 'under_review'].includes(d.status)).length,
@@ -137,7 +222,7 @@ function getAuthUser(db, token) {
 
 function fileToDataUrl(file) {
   return new Promise((resolve) => {
-    if (!file) return resolve('');
+    if (!file || typeof FileReader === 'undefined') return resolve('');
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ''));
     reader.onerror = () => resolve('');
@@ -149,6 +234,12 @@ function maskMid(val) {
   if (!val) return '';
   if (val.length <= 6) return val;
   return `${val.slice(0, 3)}${'*'.repeat(Math.min(4, val.length - 6))}${val.slice(-3)}`;
+}
+
+function requireVerifiedAgentDemo(user) {
+  if (user.role !== 'agent' || user.agent_profile?.kyc_status !== 'verified') {
+    throw err(403, 'Admin KYC verification is required before accessing the marketplace or processing requests.');
+  }
 }
 
 export async function demoRequest(method, url, { body = null, token = null, isFormData = false } = {}) {
@@ -184,6 +275,11 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
 
   if (path === '/auth/register' && method === 'POST') {
     const email = String(body?.email || '').trim().toLowerCase();
+    const name = String(body?.name || '').trim();
+    const password = String(body?.password || '');
+    if (name.length < 2) throw err(400, 'Name must be at least 2 characters.');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw err(400, 'Please provide a valid email address.');
+    if (password.length < 6) throw err(400, 'Password must be at least 6 characters.');
     if (db.users.some((u) => u.email.toLowerCase() === email)) {
       throw err(409, 'An account with this email already exists.');
     }
@@ -191,9 +287,9 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
     const role = body?.role === 'agent' ? 'agent' : 'citizen';
     const u = {
       id,
-      name: String(body?.name || '').trim(),
+      name,
       email,
-      password: String(body?.password || 'demo'),
+      password,
       role,
       phone: String(body?.phone || '').trim(),
       district: String(body?.district || 'Bengaluru Urban').trim(),
@@ -202,10 +298,11 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
     };
     db.users.push(u);
     if (role === 'agent') {
+      const licenseId = String(body?.license_id || `KA-FAC-${id}`).trim();
       db.agent_profiles.push({
         id: nextId(db.agent_profiles),
         user_id: id,
-        license_id: String(body?.license_id || `KA-FAC-${id}`).trim(),
+        license_id: licenseId,
         district: u.district,
         service_areas: String(body?.service_areas || u.district).trim(),
         kyc_status: 'pending',
@@ -216,6 +313,11 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
         avg_rating: 0,
         completed_count: 0,
         created_at: new Date().toISOString(),
+      });
+      notifyAdmins(db, {
+        type: 'kyc_submitted',
+        title: `New agent KYC pending: ${name}`,
+        message: `License ${licenseId} (${u.district})`,
       });
     }
     audit(db, u, role === 'agent' ? 'AGENT_REGISTERED' : 'CITIZEN_REGISTERED', 'user', id, { district: u.district });
@@ -291,7 +393,9 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
           ...s,
           category_name: cat?.name || '',
           category_slug: cat?.slug || '',
-          checklist: db.service_checklist_items.filter((c) => c.service_id === s.id).sort((a, b) => a.sort_order - b.sort_order),
+          checklist: db.service_checklist_items
+            .filter((c) => c.service_id === s.id && c.is_active !== 0)
+            .sort((a, b) => a.sort_order - b.sort_order),
           max_total_fee_inr: s.govt_fee_inr + s.max_agent_fee_inr,
         };
       })
@@ -303,19 +407,92 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
   // Protected routes below
   if (!user) throw err(401, 'Authentication required');
 
-  // Requests list
+  // Notifications & SLA overdue alerts
+  if (path === '/notifications' && method === 'GET') {
+    const notifications = db.notifications
+      .filter((n) => n.user_id === user.id)
+      .slice(0, 40)
+      .map((n) => ({
+        ...n,
+        ref_id: n.request_id ? (db.requests.find((r) => r.id === n.request_id)?.ref_id || '') : '',
+      }));
+    const unread_count = db.notifications.filter((n) => n.user_id === user.id && !n.is_read).length;
+
+    const nowMs = Date.now();
+    let overdueList = db.requests.filter(
+      (r) => !['issued', 'completed'].includes(r.stage) && new Date(r.sla_due_at).getTime() < nowMs
+    );
+    if (user.role === 'citizen') overdueList = overdueList.filter((r) => r.citizen_id === user.id);
+    if (user.role === 'agent') overdueList = overdueList.filter((r) => r.agent_id === user.id);
+    const overdue_alerts = overdueList
+      .sort((a, b) => new Date(a.sla_due_at) - new Date(b.sla_due_at))
+      .slice(0, 25)
+      .map((r) => ({
+        id: r.id,
+        ref_id: r.ref_id,
+        stage: r.stage,
+        sla_due_at: r.sla_due_at,
+        district: r.district,
+        service_name: db.services.find((s) => s.id === r.service_id)?.name || '',
+      }));
+
+    return { notifications, unread_count, overdue_alerts };
+  }
+
+  const notifReadMatch = path.match(/^\/notifications\/(\d+)\/read$/);
+  if (notifReadMatch && method === 'PATCH') {
+    const n = db.notifications.find((x) => x.id === Number(notifReadMatch[1]) && x.user_id === user.id);
+    if (!n) throw err(404, 'Notification not found');
+    n.is_read = 1;
+    saveDb(db);
+    return { ok: true };
+  }
+
+  if (path === '/notifications/read-all' && method === 'POST') {
+    db.notifications.forEach((n) => {
+      if (n.user_id === user.id) n.is_read = 1;
+    });
+    saveDb(db);
+    return { ok: true };
+  }
+
+  // Requests list (with search, stage filter, overdue filter, and pagination)
   if (path === '/requests' && method === 'GET') {
     const stage = query.get('stage') || 'all';
+    const q = (query.get('q') || '').trim().toLowerCase();
+    const overdueOnly = query.get('overdue') === 'true' || query.get('overdue') === '1';
+    const hasPaging = query.has('page') || query.has('limit');
+    const page = Math.max(1, parseInt(query.get('page') || '1', 10) || 1);
+    const limit = hasPaging ? Math.min(100, Math.max(1, parseInt(query.get('limit') || '20', 10) || 20)) : 1000;
+
     let list = db.requests.slice();
     if (user.role === 'citizen') list = list.filter((r) => r.citizen_id === user.id);
     if (user.role === 'agent') list = list.filter((r) => r.agent_id === user.id);
     if (stage !== 'all') list = list.filter((r) => r.stage === stage);
+    if (overdueOnly) {
+      const nowMs = Date.now();
+      list = list.filter((r) => !['issued', 'completed'].includes(r.stage) && new Date(r.sla_due_at).getTime() < nowMs);
+    }
+    if (q) {
+      list = list.filter((r) => {
+        const svc = db.services.find((s) => s.id === r.service_id);
+        return `${r.ref_id} ${svc?.name || ''} ${r.district} ${r.applicant_name} ${r.govt_ack_number || ''}`.toLowerCase().includes(q);
+      });
+    }
     list.sort((a, b) => b.id - a.id);
-    return { requests: list.map((r) => hydrateRequest(db, r)) };
+
+    const total = list.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const sliced = list.slice((page - 1) * limit, page * limit);
+    return {
+      requests: sliced.map((r) => hydrateRequest(db, r)),
+      pagination: { page, limit, total, totalPages },
+    };
   }
 
   // Citizen escrow ledger
   if (path === '/requests/ledger/mine' && method === 'GET') {
+    if (user.role !== 'citizen') throw err(403, 'Forbidden: citizen access required.');
     const transactions = db.escrow_transactions
       .filter((e) => e.payer_id === user.id)
       .sort((a, b) => b.id - a.id)
@@ -331,13 +508,20 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
   // Create request
   if (path === '/requests' && method === 'POST') {
     if (user.role !== 'citizen') throw err(403, 'Only citizens can submit requests.');
-    const svc = db.services.find((s) => s.id === Number(body?.service_id));
-    if (!svc) throw err(404, 'Service not found.');
+    const svc = db.services.find((s) => s.id === Number(body?.service_id) && s.is_active);
+    if (!svc) throw err(404, 'Selected service is not available.');
+    const applicantName = String(body?.applicant_name || user.name).trim();
+    const applicantPhone = String(body?.applicant_phone || user.phone || '').trim();
+    if (applicantName.length < 2) throw err(400, 'Applicant name is required.');
+    if (!/^[0-9+\-\s]{7,15}$/.test(applicantPhone)) throw err(400, 'Please enter a valid phone number.');
+
     const id = nextId(db.requests);
     const refId = `GB-KA-${new Date().getFullYear()}-${String(id).padStart(4, '0')}`;
     const govtFee = Number(svc.govt_fee_inr);
     const reqAgent = body?.agent_fee_inr !== undefined ? Number(body.agent_fee_inr) : Number(svc.max_agent_fee_inr);
-    const agentFee = Math.min(Math.max(0, Math.round(reqAgent)), Number(svc.max_agent_fee_inr));
+    const agentFee = Number.isFinite(reqAgent) && reqAgent >= 0
+      ? Math.min(Math.round(reqAgent), Number(svc.max_agent_fee_inr))
+      : Number(svc.max_agent_fee_inr);
     const totalFee = govtFee + agentFee;
     const now = new Date().toISOString();
     const row = {
@@ -347,8 +531,8 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
       agent_id: null,
       service_id: svc.id,
       stage: 'submitted',
-      applicant_name: String(body?.applicant_name || user.name).trim(),
-      applicant_phone: String(body?.applicant_phone || user.phone || '').trim(),
+      applicant_name: applicantName,
+      applicant_phone: applicantPhone,
       district: String(body?.district || user.district || 'Bengaluru Urban').trim(),
       taluk: String(body?.taluk || '').trim(),
       purpose: String(body?.purpose || '').trim(),
@@ -378,6 +562,7 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
       amount_inr: totalFee,
       govt_fee_inr: govtFee,
       agent_fee_inr: agentFee,
+      refund_amount_inr: 0,
       status: 'held',
       reference_code: `ESC-DEMO-${id}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
       notes: 'Simulated escrow initiated and held pending certificate issuance.',
@@ -385,6 +570,7 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
       updated_at: now,
     });
     audit(db, user, 'REQUEST_SUBMITTED', 'request', refId, { govt_fee_inr: govtFee, agent_fee_inr: agentFee });
+    notify(db, { userId: user.id, requestId: id, type: 'stage_change', title: `Request ${refId} submitted`, message: `${svc.name} created with ₹${totalFee} held in simulated escrow.` });
     saveDb(db);
     return { request: hydrateRequest(db, row) };
   }
@@ -405,30 +591,42 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
     const r = db.requests.find((x) => x.id === Number(docUploadMatch[1]));
     if (!r) throw err(404, 'Request not found.');
     if (user.role === 'citizen' && r.citizen_id !== user.id) throw err(403, 'Forbidden');
+    if (user.role === 'agent' && r.agent_id !== user.id) throw err(403, 'Forbidden');
+    if (isUploadLocked(r.stage)) {
+      throw err(409, `Document uploads are locked once a request is ${r.stage}.`);
+    }
+
     const file = isFormData ? body.get('file') : null;
-    const docType = isFormData ? String(body.get('doc_type') || 'supporting_doc') : String(body?.doc_type || 'supporting_doc');
-    const checklistItemId = isFormData && body.get('checklist_item_id') ? Number(body.get('checklist_item_id')) : null;
+    const sig = await validateDemoFileSignature(file);
+    if (!sig.valid) throw err(400, sig.error);
+
+    const docType = isFormData ? String(body.get('doc_type') || 'supporting_doc').trim() : String(body?.doc_type || 'supporting_doc').trim();
+    const rawChecklistItemId = isFormData && body.get('checklist_item_id') ? Number(body.get('checklist_item_id')) : null;
     const latest = db.request_documents.find((d) => d.request_id === r.id && d.doc_type === docType && d.is_latest);
     if (latest && latest.status === 'approved') {
       throw err(409, 'This document is already approved and locked. Only flagged documents can be re-uploaded.');
     }
+
+    const resolvedChecklistId = rawChecklistItemId ?? latest?.checklist_item_id ?? (
+      db.service_checklist_items.find((c) => c.service_id === r.service_id && c.doc_type === docType && c.is_active !== 0)?.id ?? null
+    );
+
     const nextVersion = latest ? latest.version + 1 : 1;
     if (latest) latest.is_latest = 0;
 
-    let dataUrl = '';
-    if (file) dataUrl = await fileToDataUrl(file);
+    const dataUrl = await fileToDataUrl(file);
     const id = nextId(db.request_documents);
-    const doc = {
+    db.request_documents.push({
       id,
       request_id: r.id,
-      checklist_item_id: checklistItemId ?? latest?.checklist_item_id ?? null,
+      checklist_item_id: resolvedChecklistId,
       doc_type: docType,
       version: nextVersion,
       is_latest: 1,
-      original_name: file?.name || `${docType}_v${nextVersion}.pdf`,
+      original_name: file.name || `${docType}_v${nextVersion}.pdf`,
       stored_name: `demo-doc-${id}`,
-      mime_type: file?.type || 'image/svg+xml',
-      size_bytes: file?.size || 96000,
+      mime_type: sig.detectedMime || file.type,
+      size_bytes: file.size || 0,
       status: 'pending',
       reviewer_note: '',
       reviewed_by: null,
@@ -436,12 +634,16 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
       uploaded_by: user.id,
       uploaded_at: new Date().toISOString(),
       data_url: dataUrl,
-    };
-    db.request_documents.push(doc);
+    });
 
     if (nextVersion > 1 && r.stage === 'action_required') {
       const stillFlagged = db.request_documents.some((d) => d.request_id === r.id && d.is_latest && d.status === 'flagged');
-      if (!stillFlagged) r.stage = 'doc_review';
+      if (!stillFlagged && canTransitionStage(r.stage, 'doc_review')) {
+        r.stage = 'doc_review';
+        if (r.agent_id) {
+          notify(db, { userId: r.agent_id, requestId: r.id, type: 'stage_change', title: `${r.ref_id}: v${nextVersion} re-uploaded`, message: 'All flagged documents updated. Ready for review.' });
+        }
+      }
       r.updated_at = new Date().toISOString();
     }
     audit(db, user, nextVersion > 1 ? 'DOCUMENT_REUPLOADED' : 'DOCUMENT_UPLOADED', 'request_document', id, { ref_id: r.ref_id, doc_type: docType, version: nextVersion });
@@ -452,12 +654,10 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
   // Claim request
   const claimMatch = path.match(/^\/requests\/(\d+)\/claim$/);
   if (claimMatch && method === 'POST') {
-    if (user.role !== 'agent' || user.agent_profile?.kyc_status !== 'verified') {
-      throw err(403, 'Admin KYC verification is required to claim requests.');
-    }
+    requireVerifiedAgentDemo(user);
     const r = db.requests.find((x) => x.id === Number(claimMatch[1]));
     if (!r) throw err(404, 'Request not found.');
-    if (r.agent_id !== null || r.stage !== 'submitted') throw err(409, 'Request already claimed.');
+    if (r.agent_id !== null || !canTransitionStage(r.stage, 'assigned')) throw err(409, 'Request already claimed.');
     r.agent_id = user.id;
     r.stage = 'assigned';
     r.assigned_at = new Date().toISOString();
@@ -469,6 +669,7 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
       }
     });
     audit(db, user, 'REQUEST_CLAIMED', 'request', r.ref_id, { agent_id: user.id });
+    notify(db, { userId: r.citizen_id, requestId: r.id, type: 'stage_change', title: `${r.ref_id} assigned to agent`, message: `${user.name} claimed your request.` });
     saveDb(db);
     return { request: hydrateRequest(db, r) };
   }
@@ -476,11 +677,17 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
   // Start doc review
   const startReviewMatch = path.match(/^\/requests\/(\d+)\/start-review$/);
   if (startReviewMatch && method === 'POST') {
+    requireVerifiedAgentDemo(user);
     const r = db.requests.find((x) => x.id === Number(startReviewMatch[1]));
     if (!r) throw err(404, 'Request not found.');
+    if (r.agent_id !== user.id) throw err(403, 'Forbidden: not assigned to you.');
+    if (!canTransitionStage(r.stage, 'doc_review') || r.stage !== 'assigned') {
+      throw err(409, `Cannot start review from stage "${r.stage}".`);
+    }
     r.stage = 'doc_review';
     r.updated_at = new Date().toISOString();
     audit(db, user, 'STAGE_DOC_REVIEW', 'request', r.ref_id);
+    notify(db, { userId: r.citizen_id, requestId: r.id, type: 'stage_change', title: `${r.ref_id} entered document review`, message: 'Your facilitator is inspecting the uploaded documents.' });
     saveDb(db);
     return { request: hydrateRequest(db, r) };
   }
@@ -488,17 +695,34 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
   // Review document (approve / flag)
   const reviewMatch = path.match(/^\/requests\/(\d+)\/documents\/(\d+)\/review$/);
   if (reviewMatch && method === 'PATCH') {
+    requireVerifiedAgentDemo(user);
     const r = db.requests.find((x) => x.id === Number(reviewMatch[1]));
-    const d = db.request_documents.find((x) => x.id === Number(reviewMatch[2]) && x.request_id === r?.id);
-    if (!r || !d) throw err(404, 'Document not found.');
-    d.status = body.status;
-    d.reviewer_note = String(body.note || '').trim();
+    if (!r) throw err(404, 'Request not found.');
+    if (r.agent_id !== user.id) throw err(403, 'Forbidden: not assigned to you.');
+    if (!isReviewAllowed(r.stage)) {
+      throw err(409, `Document reviews are locked while request is in stage "${r.stage}".`);
+    }
+    const d = db.request_documents.find((x) => x.id === Number(reviewMatch[2]) && x.request_id === r.id);
+    if (!d) throw err(404, 'Document not found.');
+    if (!d.is_latest) throw err(409, 'Only the latest version of a document can be reviewed.');
+    const decision = body?.status;
+    const note = String(body?.note || '').trim();
+    if (!['approved', 'flagged'].includes(decision)) throw err(400, 'Status must be "approved" or "flagged".');
+    if (decision === 'flagged' && !note) throw err(400, 'Please provide a clear reason when flagging a document.');
+
+    d.status = decision;
+    d.reviewer_note = note;
     d.reviewed_by = user.id;
     d.reviewed_at = new Date().toISOString();
-    if (d.status === 'flagged') r.stage = 'action_required';
-    else if (r.stage === 'assigned') r.stage = 'doc_review';
+    if (decision === 'flagged') {
+      r.stage = 'action_required';
+      notify(db, { userId: r.citizen_id, requestId: r.id, type: 'doc_flagged', title: `Action required on ${r.ref_id}`, message: `Document "${d.doc_type}" (v${d.version}) was flagged: ${note}` });
+    } else if (r.stage === 'assigned' && canTransitionStage(r.stage, 'doc_review')) {
+      r.stage = 'doc_review';
+      notify(db, { userId: r.citizen_id, requestId: r.id, type: 'stage_change', title: `${r.ref_id} in document review`, message: `Document "${d.doc_type}" (v${d.version}) approved.` });
+    }
     r.updated_at = new Date().toISOString();
-    audit(db, user, d.status === 'approved' ? 'DOCUMENT_APPROVED' : 'DOCUMENT_FLAGGED', 'request_document', d.id, { ref_id: r.ref_id, doc_type: d.doc_type, note: d.reviewer_note });
+    audit(db, user, decision === 'approved' ? 'DOCUMENT_APPROVED' : 'DOCUMENT_FLAGGED', 'request_document', d.id, { ref_id: r.ref_id, doc_type: d.doc_type, note });
     saveDb(db);
     return { request: hydrateRequest(db, r) };
   }
@@ -506,42 +730,64 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
   // Govt Ack
   const ackMatch = path.match(/^\/requests\/(\d+)\/govt-ack$/);
   if (ackMatch && method === 'POST') {
+    requireVerifiedAgentDemo(user);
     const r = db.requests.find((x) => x.id === Number(ackMatch[1]));
     if (!r) throw err(404, 'Request not found.');
-    if (db.request_documents.some((d) => d.request_id === r.id && d.is_latest && d.status === 'flagged')) {
-      throw err(409, 'Resolve all flagged documents before submitting to government portal.');
+    if (r.agent_id !== user.id) throw err(403, 'Forbidden: not assigned to you.');
+    if (!canTransitionStage(r.stage, 'govt_processing')) {
+      throw err(409, `Cannot submit government acknowledgement from stage "${r.stage}". Complete document review first.`);
     }
-    r.govt_ack_number = String(body.govt_ack_number || '').trim().toUpperCase();
+    const ackNumber = String(body?.govt_ack_number || '').trim().toUpperCase();
+    if (ackNumber.length < 4) throw err(400, 'Please enter a valid government acknowledgement number.');
+
+    const unapproved = db.request_documents.filter((d) => d.request_id === r.id && d.is_latest && d.status !== 'approved');
+    if (unapproved.length > 0) {
+      throw err(409, `All uploaded documents must be approved before government submission. Unapproved: ${unapproved.map((d) => `${d.doc_type} (${d.status})`).join(', ')}.`);
+    }
+    const requiredItems = db.service_checklist_items.filter((c) => c.service_id === r.service_id && c.is_required && c.is_active !== 0);
+    const approvedDocs = db.request_documents.filter((d) => d.request_id === r.id && d.is_latest && d.status === 'approved');
+    const missing = requiredItems.filter((item) => !approvedDocs.some((d) => d.checklist_item_id === item.id || d.doc_type === item.doc_type));
+    if (missing.length > 0) {
+      throw err(409, `Missing approved mandatory document(s): ${missing.map((m) => m.label).join(', ')}.`);
+    }
+
+    r.govt_ack_number = ackNumber;
     r.govt_ack_date = new Date().toISOString();
     r.stage = 'govt_processing';
     r.updated_at = r.govt_ack_date;
     audit(db, user, 'GOVT_ACK_RECORDED', 'request', r.ref_id, { govt_ack_number: r.govt_ack_number });
+    notify(db, { userId: r.citizen_id, requestId: r.id, type: 'stage_change', title: `${r.ref_id} submitted to government portal`, message: `Acknowledgement No.: ${ackNumber}.` });
     saveDb(db);
     return { request: hydrateRequest(db, r) };
   }
 
-  // Issue certificate
+  // Issue certificate (ONLY from govt_processing, MUST include certificate file)
   const issueMatch = path.match(/^\/requests\/(\d+)\/issue$/);
   if (issueMatch && method === 'POST') {
+    requireVerifiedAgentDemo(user);
     const r = db.requests.find((x) => x.id === Number(issueMatch[1]));
     if (!r) throw err(404, 'Request not found.');
-    const certNum = isFormData ? String(body.get('certificate_number') || '') : String(body?.certificate_number || '');
-    const file = isFormData ? body.get('certificate') : null;
-    if (file) {
-      r.certificate_data_url = await fileToDataUrl(file);
-      r.certificate_file_name = file.name;
-      r.certificate_file_mime = file.type;
-      r.certificate_file_path = `demo-cert-${r.id}`;
-    } else if (!r.certificate_data_url) {
-      r.certificate_file_name = `Certificate_${r.ref_id}.svg`;
-      r.certificate_file_mime = 'image/svg+xml';
-      r.certificate_file_path = `demo-cert-${r.id}`;
+    if (r.agent_id !== user.id) throw err(403, 'Forbidden: not assigned to you.');
+    if (!canTransitionStage(r.stage, 'issued')) {
+      throw err(409, `Certificate can only be issued from stage "govt_processing" (current: "${r.stage}").`);
     }
-    r.certificate_number = certNum.trim().toUpperCase();
+    const certNum = (isFormData ? String(body.get('certificate_number') || '') : String(body?.certificate_number || '')).trim().toUpperCase();
+    if (certNum.length < 4) throw err(400, 'Please provide the issued certificate number.');
+    const file = isFormData ? body.get('certificate') : null;
+    if (!file) throw err(400, 'A certificate PDF or image file is required to issue a request.');
+    const sig = await validateDemoFileSignature(file);
+    if (!sig.valid) throw err(400, sig.error);
+
+    r.certificate_data_url = await fileToDataUrl(file);
+    r.certificate_file_name = file.name;
+    r.certificate_file_mime = sig.detectedMime || file.type;
+    r.certificate_file_path = `demo-cert-${r.id}`;
+    r.certificate_number = certNum;
     r.stage = 'issued';
     r.issued_at = new Date().toISOString();
     r.updated_at = r.issued_at;
-    audit(db, user, 'CERTIFICATE_ISSUED', 'request', r.ref_id, { certificate_number: r.certificate_number });
+    audit(db, user, 'CERTIFICATE_ISSUED', 'request', r.ref_id, { certificate_number: r.certificate_number, has_file: true });
+    notify(db, { userId: r.citizen_id, requestId: r.id, type: 'stage_change', title: `Certificate issued for ${r.ref_id}`, message: `Certificate ${certNum} is ready.` });
     saveDb(db);
     return { request: hydrateRequest(db, r) };
   }
@@ -549,21 +795,36 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
   // Complete & release escrow
   const completeMatch = path.match(/^\/requests\/(\d+)\/complete$/);
   if (completeMatch && method === 'POST') {
+    if (!['citizen', 'admin'].includes(user.role)) throw err(403, 'Forbidden');
     const r = db.requests.find((x) => x.id === Number(completeMatch[1]));
     if (!r) throw err(404, 'Request not found.');
+    if (user.role === 'citizen' && r.citizen_id !== user.id) throw err(403, 'Forbidden: only the requesting citizen can confirm completion.');
+    if (!canTransitionStage(r.stage, 'completed')) throw err(409, `Only issued requests can be marked completed (current: "${r.stage}").`);
+    if (db.disputes.some((dp) => dp.request_id === r.id && ['open', 'under_review'].includes(dp.status))) {
+      throw err(409, 'Cannot complete request or release escrow while a dispute is open.');
+    }
+
+    const alreadyRefunded = db.escrow_transactions.some((e) => e.request_id === r.id && ['refunded', 'partially_refunded'].includes(e.status));
     r.stage = 'completed';
     r.completed_at = new Date().toISOString();
     r.updated_at = r.completed_at;
-    db.escrow_transactions.forEach((e) => {
-      if (e.request_id === r.id && ['initiated', 'held'].includes(e.status)) {
-        e.status = 'released';
-        e.notes = 'Simulated escrow released upon citizen confirmation.';
-        e.updated_at = new Date().toISOString();
-      }
-    });
+    let releasedCount = 0;
+    if (!alreadyRefunded) {
+      db.escrow_transactions.forEach((e) => {
+        if (e.request_id === r.id && ['initiated', 'held'].includes(e.status)) {
+          e.status = 'released';
+          e.notes = 'Simulated escrow released upon citizen confirmation.';
+          e.updated_at = r.completed_at;
+          releasedCount++;
+        }
+      });
+    }
     const prof = db.agent_profiles.find((p) => p.user_id === r.agent_id);
     if (prof) prof.completed_count += 1;
-    audit(db, user, 'REQUEST_COMPLETED_ESCROW_RELEASED', 'request', r.ref_id, { released_agent_fee: r.agent_fee_inr });
+    if (r.agent_id) {
+      notify(db, { userId: r.agent_id, requestId: r.id, type: 'stage_change', title: `${r.ref_id} completed`, message: releasedCount > 0 ? `Simulated escrow of ₹${r.agent_fee_inr} released.` : 'Citizen confirmed receipt.' });
+    }
+    audit(db, user, 'REQUEST_COMPLETED_ESCROW_RELEASED', 'request', r.ref_id, { released_agent_fee: releasedCount > 0 ? r.agent_fee_inr : 0 });
     saveDb(db);
     return { request: hydrateRequest(db, r) };
   }
@@ -571,16 +832,22 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
   // Rating
   const ratingMatch = path.match(/^\/requests\/(\d+)\/rating$/);
   if (ratingMatch && method === 'POST') {
+    if (user.role !== 'citizen') throw err(403, 'Forbidden');
     const r = db.requests.find((x) => x.id === Number(ratingMatch[1]));
     if (!r) throw err(404, 'Request not found.');
-    if (db.ratings.some((rt) => rt.request_id === r.id)) throw err(409, 'Already rated.');
+    if (r.citizen_id !== user.id) throw err(403, 'Forbidden');
+    if (!['issued', 'completed'].includes(r.stage)) throw err(409, 'Ratings are allowed only after certificate issuance.');
+    if (!r.agent_id) throw err(409, 'No agent assigned to rate.');
+    const score = Number(body?.score);
+    if (!Number.isInteger(score) || score < 1 || score > 5) throw err(400, 'Score must be an integer between 1 and 5.');
+    if (db.ratings.some((rt) => rt.request_id === r.id)) throw err(409, 'You have already rated this request.');
     db.ratings.push({
       id: nextId(db.ratings),
       request_id: r.id,
       citizen_id: user.id,
       agent_id: r.agent_id,
-      score: Number(body.score),
-      comment: String(body.comment || '').trim(),
+      score,
+      comment: String(body?.comment || '').trim().slice(0, 500),
       created_at: new Date().toISOString(),
     });
     const agentRatings = db.ratings.filter((rt) => rt.agent_id === r.agent_id);
@@ -588,7 +855,7 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
     if (prof) {
       prof.avg_rating = Number((agentRatings.reduce((s, x) => s + x.score, 0) / agentRatings.length).toFixed(2));
     }
-    audit(db, user, 'AGENT_RATED', 'request', r.ref_id, { score: Number(body.score) });
+    audit(db, user, 'AGENT_RATED', 'request', r.ref_id, { score });
     saveDb(db);
     return { request: hydrateRequest(db, r) };
   }
@@ -596,14 +863,21 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
   // Dispute
   const disputeMatch = path.match(/^\/requests\/(\d+)\/dispute$/);
   if (disputeMatch && method === 'POST') {
+    if (user.role !== 'citizen') throw err(403, 'Forbidden');
     const r = db.requests.find((x) => x.id === Number(disputeMatch[1]));
     if (!r) throw err(404, 'Request not found.');
+    if (r.citizen_id !== user.id) throw err(403, 'Forbidden');
+    const reason = String(body?.reason || '').trim();
+    if (reason.length < 3) throw err(400, 'Please select or enter a dispute reason.');
+    if (db.disputes.some((d) => d.request_id === r.id && ['open', 'under_review'].includes(d.status))) {
+      throw err(409, 'An active dispute is already open for this request.');
+    }
     db.disputes.push({
       id: nextId(db.disputes),
       request_id: r.id,
       opened_by: user.id,
-      reason: String(body.reason || '').trim(),
-      description: String(body.description || '').trim(),
+      reason,
+      description: String(body?.description || '').trim(),
       status: 'open',
       resolution_note: '',
       refund_amount_inr: 0,
@@ -611,17 +885,23 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
       created_at: new Date().toISOString(),
       resolved_at: null,
     });
-    audit(db, user, 'DISPUTE_OPENED', 'dispute', r.ref_id, { reason: body.reason });
+    if (r.agent_id) {
+      notify(db, { userId: r.agent_id, requestId: r.id, type: 'dispute', title: `Dispute opened on ${r.ref_id}`, message: reason });
+    }
+    audit(db, user, 'DISPUTE_OPENED', 'dispute', r.ref_id, { reason });
     saveDb(db);
     return { request: hydrateRequest(db, r) };
   }
 
   // Agent endpoints
   if (path === '/agent/kyc' && method === 'POST') {
+    if (user.role !== 'agent') throw err(403, 'Forbidden');
+    const licenseId = String(body?.license_id || '').trim();
+    if (licenseId.length < 4) throw err(400, 'Valid license / facilitator ID is required.');
     let prof = db.agent_profiles.find((p) => p.user_id === user.id);
     if (prof) {
       Object.assign(prof, {
-        license_id: String(body.license_id || prof.license_id),
+        license_id: licenseId,
         district: String(body.district || prof.district),
         service_areas: String(body.service_areas || prof.service_areas),
         bio: String(body.bio || ''),
@@ -632,7 +912,7 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
       prof = {
         id: nextId(db.agent_profiles),
         user_id: user.id,
-        license_id: String(body.license_id || ''),
+        license_id: licenseId,
         district: String(body.district || user.district),
         service_areas: String(body.service_areas || ''),
         bio: String(body.bio || ''),
@@ -650,9 +930,7 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
   }
 
   if (path === '/agent/marketplace' && method === 'GET') {
-    if (user.role !== 'agent' || user.agent_profile?.kyc_status !== 'verified') {
-      throw err(403, 'Admin KYC verification is required before accessing the marketplace.');
-    }
+    requireVerifiedAgentDemo(user);
     const district = query.get('district') || 'all';
     const serviceId = query.get('service_id') ? Number(query.get('service_id')) : null;
     const requests = db.requests
@@ -664,6 +942,7 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
   }
 
   if (path === '/agent/earnings' && method === 'GET') {
+    if (user.role !== 'agent') throw err(403, 'Forbidden');
     const ledger = db.escrow_transactions
       .filter((e) => e.payee_id === user.id)
       .sort((a, b) => b.id - a.id)
@@ -673,20 +952,31 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
         return { ...e, ref_id: r?.ref_id || '', stage: r?.stage || '', district: r?.district || '', service_name: s?.name || '' };
       });
     const summary = {
-      released_inr: ledger.filter((e) => e.status === 'released').reduce((s, e) => s + e.agent_fee_inr, 0),
+      released_inr: ledger.reduce((sum, e) => {
+        if (e.status === 'released') return sum + e.agent_fee_inr;
+        if (e.status === 'partially_refunded') return sum + Math.max(0, e.agent_fee_inr - (e.refund_amount_inr || 0));
+        return sum;
+      }, 0),
       held_inr: ledger.filter((e) => ['initiated', 'held'].includes(e.status)).reduce((s, e) => s + e.agent_fee_inr, 0),
-      refunded_inr: ledger.filter((e) => e.status === 'refunded').reduce((s, e) => s + e.agent_fee_inr, 0),
+      refunded_inr: ledger.reduce((s, e) => s + (e.refund_amount_inr || 0), 0),
       total_jobs: ledger.length,
     };
     const profile = db.agent_profiles.find((p) => p.user_id === user.id) || {};
     return { summary, ledger, profile };
   }
 
-  // Document preview URL in demo mode
+  // Document preview URL in demo mode with RBAC check
   const docFileMatch = path.match(/^\/documents\/(\d+)\/file$/);
   if (docFileMatch && method === 'GET') {
     const d = db.request_documents.find((x) => x.id === Number(docFileMatch[1]));
     if (!d) throw err(404, 'Document not found');
+    const r = db.requests.find((x) => x.id === d.request_id);
+    if (!r) throw err(404, 'Request not found');
+    const allowed =
+      user.role === 'admin' ||
+      (user.role === 'citizen' && r.citizen_id === user.id) ||
+      (user.role === 'agent' && r.agent_id === user.id);
+    if (!allowed) throw err(403, 'Forbidden: you do not have permission to view this document.');
     return { dataUrl: d.data_url || '', mime_type: d.mime_type, original_name: d.original_name };
   }
 
@@ -694,6 +984,12 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
   if (certFileMatch && method === 'GET') {
     const r = db.requests.find((x) => x.id === Number(certFileMatch[1]));
     if (!r) throw err(404, 'Certificate not found');
+    const allowed =
+      user.role === 'admin' ||
+      (user.role === 'citizen' && r.citizen_id === user.id) ||
+      (user.role === 'agent' && r.agent_id === user.id);
+    if (!allowed) throw err(403, 'Forbidden: cannot access this certificate.');
+    if (!r.certificate_file_path) throw err(404, 'Certificate has not been issued yet.');
     return { dataUrl: r.certificate_data_url || '', mime_type: r.certificate_file_mime || 'image/svg+xml', original_name: r.certificate_file_name || 'certificate.svg' };
   }
 
@@ -720,10 +1016,11 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
       const trendMap = {};
       db.escrow_transactions.forEach((e) => {
         const day = e.created_at.slice(0, 10);
-        if (!trendMap[day]) trendMap[day] = { day, total_inr: 0, govt_inr: 0, agent_inr: 0, tx_count: 0 };
-        trendMap[day].total_inr += e.amount_inr;
+        if (!trendMap[day]) trendMap[day] = { day, total_inr: 0, govt_inr: 0, agent_inr: 0, refunded_inr: 0, tx_count: 0 };
+        trendMap[day].total_inr += e.amount_inr - (e.refund_amount_inr || 0);
         trendMap[day].govt_inr += e.govt_fee_inr;
         trendMap[day].agent_inr += e.agent_fee_inr;
+        trendMap[day].refunded_inr += e.refund_amount_inr || 0;
         trendMap[day].tx_count += 1;
       });
       const volumeTrend = Object.values(trendMap).sort((a, b) => a.day.localeCompare(b.day));
@@ -735,9 +1032,15 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
           issued_requests: db.requests.filter((r) => ['issued', 'completed'].includes(r.stage)).length,
           pending_kyc: db.agent_profiles.filter((a) => a.kyc_status === 'pending').length,
           open_disputes: db.disputes.filter((d) => ['open', 'under_review'].includes(d.status)).length,
-          escrow_volume_inr: db.escrow_transactions.filter((e) => ['held', 'released'].includes(e.status)).reduce((s, e) => s + e.amount_inr, 0),
-          released_fees_inr: db.escrow_transactions.filter((e) => e.status === 'released').reduce((s, e) => s + e.agent_fee_inr, 0),
-          refunded_inr: db.escrow_transactions.filter((e) => e.status === 'refunded').reduce((s, e) => s + e.agent_fee_inr, 0),
+          escrow_volume_inr: db.escrow_transactions
+            .filter((e) => ['held', 'released', 'partially_refunded'].includes(e.status))
+            .reduce((s, e) => s + (e.amount_inr - (e.refund_amount_inr || 0)), 0),
+          released_fees_inr: db.escrow_transactions.reduce((s, e) => {
+            if (e.status === 'released') return s + e.agent_fee_inr;
+            if (e.status === 'partially_refunded') return s + Math.max(0, e.agent_fee_inr - (e.refund_amount_inr || 0));
+            return s;
+          }, 0),
+          refunded_inr: db.escrow_transactions.reduce((s, e) => s + (e.refund_amount_inr || 0), 0),
         },
         byStage,
         byCategory,
@@ -751,7 +1054,9 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
         services: db.services.map((s) => ({
           ...s,
           category_name: db.service_categories.find((c) => c.id === s.category_id)?.name || '',
-          checklist: db.service_checklist_items.filter((c) => c.service_id === s.id),
+          checklist: db.service_checklist_items
+            .filter((c) => c.service_id === s.id && c.is_active !== 0)
+            .sort((a, b) => a.sort_order - b.sort_order),
         })),
       };
     }
@@ -778,19 +1083,21 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
           db.service_checklist_items.push({
             id: nextId(db.service_checklist_items),
             service_id: id,
-            doc_type: String(item.doc_type || item.label).toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+            doc_type: String(item.doc_type || item.label).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, ''),
             label: item.label,
             description: item.description || '',
             is_required: item.is_required ? 1 : 0,
             sort_order: idx + 1,
+            is_active: 1,
           });
         }
       });
       audit(db, user, 'SERVICE_CREATED', 'service', svc.code, { name: svc.name });
       saveDb(db);
-      return { service: svc };
+      return { service: { ...svc, checklist: db.service_checklist_items.filter((c) => c.service_id === id && c.is_active !== 0) } };
     }
 
+    // Preserve document links when editing checklists (upsert in place, soft-deactivate referenced removed items)
     const patchSvcMatch = path.match(/^\/admin\/services\/(\d+)$/);
     if (patchSvcMatch && method === 'PATCH') {
       const svc = db.services.find((s) => s.id === Number(patchSvcMatch[1]));
@@ -799,31 +1106,62 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
         name: body.name ?? svc.name,
         department: body.department ?? svc.department,
         description: body.description ?? svc.description,
-        govt_fee_inr: body.govt_fee_inr !== undefined ? Number(body.govt_fee_inr) : svc.govt_fee_inr,
-        max_agent_fee_inr: body.max_agent_fee_inr !== undefined ? Number(body.max_agent_fee_inr) : svc.max_agent_fee_inr,
-        sla_days: body.sla_days !== undefined ? Number(body.sla_days) : svc.sla_days,
+        govt_fee_inr: body.govt_fee_inr !== undefined ? Math.max(0, Math.round(Number(body.govt_fee_inr))) : svc.govt_fee_inr,
+        max_agent_fee_inr: body.max_agent_fee_inr !== undefined ? Math.max(0, Math.round(Number(body.max_agent_fee_inr))) : svc.max_agent_fee_inr,
+        sla_days: body.sla_days !== undefined ? Math.max(1, Math.round(Number(body.sla_days))) : svc.sla_days,
         is_active: body.is_active !== undefined ? (body.is_active ? 1 : 0) : svc.is_active,
         updated_at: new Date().toISOString(),
       });
       if (Array.isArray(body.checklist)) {
-        db.service_checklist_items = db.service_checklist_items.filter((c) => c.service_id !== svc.id);
+        const currentItems = db.service_checklist_items.filter((c) => c.service_id === svc.id);
+        const keptIds = new Set();
+
         body.checklist.forEach((item, idx) => {
-          if (item.label) {
-            db.service_checklist_items.push({
-              id: nextId(db.service_checklist_items),
-              service_id: svc.id,
-              doc_type: String(item.doc_type || item.label).toLowerCase().replace(/[^a-z0-9]+/g, '_'),
-              label: item.label,
-              description: item.description || '',
+          const label = String(item?.label || '').trim();
+          if (!label) return;
+          const docType = String(item.doc_type || label).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+          const matchById = item.id ? currentItems.find((c) => c.id === Number(item.id)) : null;
+          const match = matchById || currentItems.find((c) => c.doc_type === docType);
+
+          if (match && !keptIds.has(match.id)) {
+            Object.assign(match, {
+              doc_type: docType,
+              label,
+              description: String(item.description || '').trim(),
               is_required: item.is_required ? 1 : 0,
               sort_order: idx + 1,
+              is_active: 1,
             });
+            keptIds.add(match.id);
+          } else {
+            const newId = nextId(db.service_checklist_items);
+            db.service_checklist_items.push({
+              id: newId,
+              service_id: svc.id,
+              doc_type: docType,
+              label,
+              description: String(item.description || '').trim(),
+              is_required: item.is_required ? 1 : 0,
+              sort_order: idx + 1,
+              is_active: 1,
+            });
+            keptIds.add(newId);
+          }
+        });
+
+        currentItems.forEach((oldItem) => {
+          if (keptIds.has(oldItem.id)) return;
+          const hasDocs = db.request_documents.some((d) => d.checklist_item_id === oldItem.id);
+          if (hasDocs) {
+            oldItem.is_active = 0;
+          } else {
+            db.service_checklist_items = db.service_checklist_items.filter((c) => c.id !== oldItem.id);
           }
         });
       }
       audit(db, user, 'SERVICE_UPDATED', 'service', svc.code, { govt_fee_inr: svc.govt_fee_inr, max_agent_fee_inr: svc.max_agent_fee_inr });
       saveDb(db);
-      return { service: svc };
+      return { service: { ...svc, checklist: db.service_checklist_items.filter((c) => c.service_id === svc.id && c.is_active !== 0) } };
     }
 
     if (path === '/admin/agents' && method === 'GET') {
@@ -845,11 +1183,13 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
     if (kycMatch && method === 'PATCH') {
       const ap = db.agent_profiles.find((p) => p.user_id === Number(kycMatch[1]));
       if (!ap) throw err(404, 'Agent profile not found');
+      if (!['verified', 'rejected', 'pending'].includes(body?.kyc_status)) throw err(400, 'Invalid KYC status.');
       ap.kyc_status = body.kyc_status;
       ap.kyc_notes = String(body.kyc_notes || '');
       ap.verified_by = user.id;
       if (ap.kyc_status === 'verified') ap.verified_at = new Date().toISOString();
       audit(db, user, `AGENT_KYC_${ap.kyc_status.toUpperCase()}`, 'agent_profile', ap.id, { notes: ap.kyc_notes });
+      notify(db, { userId: ap.user_id, type: 'kyc_update', title: `KYC status updated: ${ap.kyc_status}`, message: ap.kyc_notes });
       saveDb(db);
       return { ok: true, kyc_status: ap.kyc_status };
     }
@@ -857,8 +1197,11 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
     const reassignMatch = path.match(/^\/admin\/requests\/(\d+)\/reassign$/);
     if (reassignMatch && method === 'POST') {
       const r = db.requests.find((x) => x.id === Number(reassignMatch[1]));
-      const agent = db.users.find((u) => u.id === Number(body.agent_id));
-      if (!r || !agent) throw err(404, 'Request or agent not found');
+      if (!r) throw err(404, 'Request not found');
+      if (r.stage === 'completed') throw err(409, 'Completed requests cannot be reassigned.');
+      const agent = db.users.find((u) => u.id === Number(body?.agent_id) && u.role === 'agent');
+      const ap = agent ? db.agent_profiles.find((p) => p.user_id === agent.id) : null;
+      if (!agent || ap?.kyc_status !== 'verified') throw err(400, 'Target agent must be KYC-verified.');
       r.agent_id = agent.id;
       if (r.stage === 'submitted') r.stage = 'assigned';
       r.assigned_at = new Date().toISOString();
@@ -866,7 +1209,9 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
       db.escrow_transactions.forEach((e) => {
         if (e.request_id === r.id && ['initiated', 'held'].includes(e.status)) e.payee_id = agent.id;
       });
-      audit(db, user, 'REQUEST_FORCE_REASSIGNED', 'request', r.ref_id, { new_agent_name: agent.name, reason: body.reason });
+      audit(db, user, 'REQUEST_FORCE_REASSIGNED', 'request', r.ref_id, { new_agent_name: agent.name, reason: body?.reason });
+      notify(db, { userId: agent.id, requestId: r.id, type: 'stage_change', title: `Assigned ${r.ref_id}`, message: 'Admin reassigned this request to you.' });
+      notify(db, { userId: r.citizen_id, requestId: r.id, type: 'stage_change', title: `${r.ref_id} reassigned`, message: `Now handled by ${agent.name}.` });
       saveDb(db);
       return { ok: true, ref_id: r.ref_id, agent_name: agent.name };
     }
@@ -877,13 +1222,15 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
         const s = r ? db.services.find((x) => x.id === r.service_id) : null;
         const c = db.users.find((u) => u.id === d.opened_by);
         const a = r?.agent_id ? db.users.find((u) => u.id === r.agent_id) : null;
-        const esc = r ? db.escrow_transactions.filter((e) => e.request_id === r.id).sort((x, y) => y.id - x.id)[0] : null;
+        const escRows = r ? db.escrow_transactions.filter((e) => e.request_id === r.id).sort((x, y) => y.id - x.id) : [];
         return {
           ...d,
           ref_id: r?.ref_id || '', stage: r?.stage || '', govt_fee_inr: r?.govt_fee_inr || 0,
           agent_fee_inr: r?.agent_fee_inr || 0, total_fee_inr: r?.total_fee_inr || 0,
           district: r?.district || '', service_name: s?.name || '', citizen_name: c?.name || '',
-          agent_name: a?.name || '', escrow_status: esc?.status || 'held',
+          agent_name: a?.name || '',
+          escrow_status: escRows[0]?.status || 'held',
+          escrow_refund_amount_inr: escRows.reduce((sum, e) => sum + Number(e.refund_amount_inr || 0), 0),
         };
       });
       return { disputes };
@@ -893,30 +1240,60 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
     if (resolveMatch && method === 'POST') {
       const d = db.disputes.find((x) => x.id === Number(resolveMatch[1]));
       if (!d) throw err(404, 'Dispute not found');
+      if (!['open', 'under_review'].includes(d.status)) throw err(409, 'This dispute has already been resolved.');
+      const decision = body?.status;
+      if (!['resolved_refund', 'resolved_release', 'dismissed'].includes(decision)) {
+        throw err(400, 'Invalid resolution decision.');
+      }
+
       const r = db.requests.find((x) => x.id === d.request_id);
-      d.status = body.status;
-      d.resolution_note = String(body.resolution_note || '');
-      d.resolved_by = user.id;
-      d.resolved_at = new Date().toISOString();
-      if (d.status === 'resolved_refund') {
-        d.refund_amount_inr = Math.min(Number(body.refund_amount_inr ?? r.total_fee_inr), r.total_fee_inr);
-        db.escrow_transactions.forEach((e) => {
-          if (e.request_id === r.id) {
-            e.status = 'refunded';
-            e.notes = `Simulated refund of ₹${d.refund_amount_inr}: ${d.resolution_note}`;
+      const escRows = db.escrow_transactions.filter((e) => e.request_id === r.id);
+      if (['resolved_refund', 'resolved_release'].includes(decision) && escRows.some((e) => isFinalizedEscrow(e.status))) {
+        throw err(409, 'Payment has already been finalized (released or refunded) and cannot be modified.');
+      }
+
+      let refundAmount = 0;
+      let escrowStatusAfter = escRows[0]?.status || 'held';
+      const note = String(body?.resolution_note || '').trim();
+
+      if (decision === 'resolved_refund') {
+        const rawRefund = body?.refund_amount_inr !== undefined ? Number(body.refund_amount_inr) : r.total_fee_inr;
+        if (!Number.isFinite(rawRefund) || rawRefund <= 0 || Math.round(rawRefund) > r.total_fee_inr) {
+          throw err(400, `Refund amount must be between ₹1 and ₹${r.total_fee_inr}.`);
+        }
+        refundAmount = Math.round(rawRefund);
+        const isPartial = refundAmount < r.total_fee_inr;
+        escrowStatusAfter = isPartial ? 'partially_refunded' : 'refunded';
+        escRows.forEach((e) => {
+          if (['initiated', 'held'].includes(e.status)) {
+            e.status = escrowStatusAfter;
+            e.refund_amount_inr = refundAmount;
+            e.notes = isPartial
+              ? `Simulated partial refund of ₹${refundAmount} (net remaining ₹${r.total_fee_inr - refundAmount}): ${note || 'Admin dispute resolution'}`
+              : `Simulated full refund of ₹${refundAmount}: ${note || 'Admin dispute resolution'}`;
+            e.updated_at = new Date().toISOString();
           }
         });
-      } else if (d.status === 'resolved_release') {
-        db.escrow_transactions.forEach((e) => {
-          if (e.request_id === r.id) {
+      } else if (decision === 'resolved_release') {
+        escrowStatusAfter = 'released';
+        escRows.forEach((e) => {
+          if (['initiated', 'held'].includes(e.status)) {
             e.status = 'released';
-            e.notes = `Simulated escrow released: ${d.resolution_note}`;
+            e.notes = `Simulated escrow released: ${note}`;
+            e.updated_at = new Date().toISOString();
           }
         });
       }
-      audit(db, user, `DISPUTE_${d.status.toUpperCase()}`, 'dispute', d.id, { ref_id: r?.ref_id, refund_amount_inr: d.refund_amount_inr });
+
+      d.status = decision;
+      d.resolution_note = note;
+      d.refund_amount_inr = refundAmount;
+      d.resolved_by = user.id;
+      d.resolved_at = new Date().toISOString();
+      audit(db, user, `DISPUTE_${decision.toUpperCase()}`, 'dispute', d.id, { ref_id: r?.ref_id, refund_amount_inr: refundAmount, escrow_status: escrowStatusAfter });
+      notify(db, { userId: d.opened_by, requestId: r.id, type: 'dispute_resolved', title: `Dispute resolved for ${r.ref_id}`, message: decision === 'resolved_refund' ? `Refund of ₹${refundAmount} approved.` : `Resolution: ${decision.replace('_', ' ')}.` });
       saveDb(db);
-      return { ok: true, status: d.status, refund_amount_inr: d.refund_amount_inr };
+      return { ok: true, status: d.status, refund_amount_inr: refundAmount, escrow_status: escrowStatusAfter };
     }
 
     if (path === '/admin/audit-logs' && method === 'GET') {
@@ -931,7 +1308,6 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
     }
 
     if (path === '/admin/export/xlsx' && method === 'GET') {
-      // Static demo mode produces a clean multi-section CSV/SpreadsheetML workbook download
       const rows = [
         ['GovBridge Demo Export (Static Mode)'],
         ['Generated At', new Date().toISOString()],

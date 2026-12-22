@@ -7,7 +7,9 @@ export function StageBadge({ stage }) {
 }
 
 export function EscrowBadge({ status }) {
-  const label = status ? status.charAt(0).toUpperCase() + status.slice(1) : 'Initiated';
+  const label = status
+    ? status.split('_').map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join(' ')
+    : 'Initiated';
   return <span className={`badge ${escrowBadgeClass(status)}`}>{label}</span>;
 }
 

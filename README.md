@@ -42,14 +42,14 @@ npm run build
 npm start
 ```
 
-Open `http://localhost:3001`. On first launch, GovBridge presents the **First-Admin Setup** screen. Optionally check **Load starter fee-capped service definitions** to populate the catalog (zero mock users or requests are seeded in live mode).
+Open `http://localhost:5000`. On first launch, GovBridge presents the **First-Admin Setup** screen. Optionally check **Load starter fee-capped service definitions** to populate the catalog (zero mock users or requests are seeded in live mode).
 
 ### Development Mode
 
 Run the API and Vite dev server in two terminals:
 
 ```bash
-npm run dev:server   # Express API on http://localhost:3001
+npm run dev:server   # Express API on http://localhost:5000
 npm run dev          # Vite dev server on http://localhost:5173 (proxied /api)
 ```
 
@@ -98,9 +98,12 @@ Demo accounts (password: `demo`):
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `PORT` | `3001` | HTTP server port |
-| `JWT_SECRET` | dev fallback | Secret key for signing JWT tokens (set in production) |
-| `GOVBRIDGE_DB_PATH` | `server/data/govbridge.sqlite` | Path to SQLite database file |
+| `PORT` | `5000` | HTTP server port (binds to `0.0.0.0`) |
+| `JWT_SECRET` | dev fallback *(blocked in prod)* | Required secret key (≥32 chars, non-placeholder) when `NODE_ENV=production` |
+| `DB_PATH` | `data/govbridge.sqlite` | Path to SQLite database file (also accepts legacy `GOVBRIDGE_DB_PATH`) |
+| `UPLOAD_DIR` | `uploads` | Directory for private RBAC-gated uploads |
+| `LOGIN_RATE_LIMIT_MAX` | `20` | Max login requests per 15-minute window per IP |
+| `REGISTER_RATE_LIMIT_MAX` | `10` | Max registration requests per 15-minute window per IP |
 
 ## License
 

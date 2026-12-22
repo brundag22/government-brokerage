@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
-import { db } from '../db.js';
+import { db, withTransaction } from '../db.js';
 import { signToken } from '../middleware/auth.js';
 import { writeAudit } from '../utils/audit.js';
 import { KARNATAKA_CATALOG_PRESET } from '../utils/catalogPreset.js';
@@ -28,10 +28,6 @@ router.get('/status', (_req, res) => {
 });
 
 router.post('/admin', (req, res) => {
-  if (hasAdminUser()) {
-    return res.status(409).json({ error: 'Initial setup has already been completed. Please sign in.' });
-  }
-
   const name = String(req.body?.name || '').trim();
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
@@ -51,32 +47,51 @@ router.post('/admin', (req, res) => {
 
   const passwordHash = bcrypt.hashSync(password, 10);
 
-  const info = db.prepare(`
-    INSERT INTO users (name, email, password_hash, role, phone, district)
-    VALUES (?, ?, ?, 'admin', ?, ?)
-  `).run(name, email, passwordHash, phone, district);
+  let result;
+  try {
+    result = withTransaction(() => {
+      if (hasAdminUser()) {
+        const conflict = new Error('Initial setup has already been completed. Please sign in.');
+        conflict.status = 409;
+        throw conflict;
+      }
 
-  const user = db
-    .prepare('SELECT id, name, email, role, phone, district, is_active, created_at FROM users WHERE id = ?')
-    .get(info.lastInsertRowid);
+      const info = db.prepare(`
+        INSERT INTO users (name, email, password_hash, role, phone, district)
+        VALUES (?, ?, ?, 'admin', ?, ?)
+      `).run(name, email, passwordHash, phone, district);
 
-  let presetLoaded = false;
-  if (loadCatalogPreset) {
-    insertCatalogPreset();
-    presetLoaded = true;
+      const user = db
+        .prepare('SELECT id, name, email, role, phone, district, is_active, created_at FROM users WHERE id = ?')
+        .get(info.lastInsertRowid);
+
+      let presetLoaded = false;
+      if (loadCatalogPreset) {
+        insertCatalogPreset();
+        presetLoaded = true;
+      }
+
+      writeAudit({
+        actor: user,
+        action: 'SETUP_ADMIN_CREATED',
+        entityType: 'user',
+        entityId: user.id,
+        details: { email: user.email, presetLoaded },
+        req,
+        strict: true,
+      });
+
+      return { user, presetLoaded };
+    });
+  } catch (err) {
+    if (err?.status === 409) {
+      return res.status(409).json({ error: err.message });
+    }
+    throw err;
   }
 
-  writeAudit({
-    actor: user,
-    action: 'SETUP_ADMIN_CREATED',
-    entityType: 'user',
-    entityId: user.id,
-    details: { email: user.email, presetLoaded },
-    req,
-  });
-
-  const token = signToken(user);
-  res.status(201).json({ token, user, presetLoaded });
+  const token = signToken(result.user);
+  res.status(201).json({ token, user: result.user, presetLoaded: result.presetLoaded });
 });
 
 export function insertCatalogPreset() {

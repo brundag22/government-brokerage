@@ -1,7 +1,35 @@
 import jwt from 'jsonwebtoken';
 import { db } from '../db.js';
 
-export const JWT_SECRET = process.env.JWT_SECRET || 'govbridge-local-dev-secret-change-in-production';
+const DEV_FALLBACK_SECRET = 'govbridge-local-dev-secret-change-in-production';
+const PLACEHOLDER_SECRETS = new Set([
+  DEV_FALLBACK_SECRET,
+  'change-this-to-a-long-random-secret',
+  'secret',
+  'changeme',
+]);
+
+export function resolveJwtSecret(env = process.env) {
+  const configured = String(env.JWT_SECRET || '').trim();
+  const isProd = env.NODE_ENV === 'production';
+
+  if (isProd) {
+    if (!configured || configured.length < 32 || PLACEHOLDER_SECRETS.has(configured)) {
+      throw new Error(
+        'JWT_SECRET must be set to a non-placeholder random string of at least 32 characters in production.'
+      );
+    }
+    return configured;
+  }
+
+  if (!configured) {
+    console.warn('[auth] JWT_SECRET not set; using development fallback secret (do not use in production).');
+    return DEV_FALLBACK_SECRET;
+  }
+  return configured;
+}
+
+export const JWT_SECRET = resolveJwtSecret();
 
 export function signToken(user) {
   return jwt.sign(

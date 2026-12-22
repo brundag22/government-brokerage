@@ -88,9 +88,15 @@ router.get('/marketplace', authenticate, requireVerifiedAgent, (req, res) => {
 router.get('/earnings', authenticate, requireRole('agent'), (req, res) => {
   const summary = db.prepare(`
     SELECT
-      COALESCE(SUM(CASE WHEN e.status = 'released' THEN e.agent_fee_inr ELSE 0 END), 0) AS released_inr,
+      COALESCE(SUM(
+        CASE
+          WHEN e.status = 'released' THEN e.agent_fee_inr
+          WHEN e.status = 'partially_refunded' THEN MAX(0, e.agent_fee_inr - e.refund_amount_inr)
+          ELSE 0
+        END
+      ), 0) AS released_inr,
       COALESCE(SUM(CASE WHEN e.status IN ('initiated', 'held') THEN e.agent_fee_inr ELSE 0 END), 0) AS held_inr,
-      COALESCE(SUM(CASE WHEN e.status = 'refunded' THEN e.agent_fee_inr ELSE 0 END), 0) AS refunded_inr,
+      COALESCE(SUM(e.refund_amount_inr), 0) AS refunded_inr,
       COUNT(*) AS total_jobs
     FROM escrow_transactions e
     WHERE e.payee_id = ?

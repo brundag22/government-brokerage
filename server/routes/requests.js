@@ -2,9 +2,15 @@ import { Router } from 'express';
 import multer from 'multer';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { db, UPLOADS_DIR, generateRefId, generateEscrowRef, sanitizeFilename } from '../db.js';
+import { db, withTransaction, UPLOADS_DIR, generateRefId, generateEscrowRef, sanitizeFilename } from '../db.js';
 import { authenticate, requireRole, requireVerifiedAgent } from '../middleware/auth.js';
-import { writeAudit } from '../utils/audit.js';
+import { writeAudit, createNotification } from '../utils/audit.js';
+import { validateFileSignature, safeUnlink } from '../utils/fileValidation.js';
+import {
+  canTransitionStage,
+  isUploadLocked,
+  isReviewAllowed,
+} from '../utils/workflow.js';
 
 const router = Router();
 
@@ -36,11 +42,20 @@ const upload = multer({
   },
 });
 
+function handleHttpError(res, err) {
+  if (err?.status) {
+    return res.status(err.status).json({ error: err.message });
+  }
+  throw err;
+}
+
 function hydrateRequest(row) {
   if (!row) return null;
   const documents = db
     .prepare(`
-      SELECT d.*, ci.label AS checklist_label, u.name AS uploaded_by_name, rv.name AS reviewed_by_name
+      SELECT d.*, ci.label AS checklist_label, ci.is_required AS checklist_is_required,
+             ci.is_active AS checklist_is_active,
+             u.name AS uploaded_by_name, rv.name AS reviewed_by_name
       FROM request_documents d
       LEFT JOIN service_checklist_items ci ON ci.id = d.checklist_item_id
       LEFT JOIN users u ON u.id = d.uploaded_by
@@ -70,7 +85,7 @@ function hydrateRequest(row) {
     .all(row.id);
 
   const checklist = db
-    .prepare('SELECT * FROM service_checklist_items WHERE service_id = ? ORDER BY sort_order ASC, id ASC')
+    .prepare('SELECT * FROM service_checklist_items WHERE service_id = ? AND is_active = 1 ORDER BY sort_order ASC, id ASC')
     .all(row.service_id);
 
   return {
@@ -78,6 +93,7 @@ function hydrateRequest(row) {
     documents,
     escrow_transactions: escrow,
     escrow_status: escrow[0]?.status || 'initiated',
+    refund_amount_inr: escrow.reduce((sum, e) => sum + Number(e.refund_amount_inr || 0), 0),
     rating,
     disputes,
     checklist,
@@ -110,47 +126,87 @@ function getRequestFullRow(id) {
     .get(id);
 }
 
-// List requests scoped strictly by role
+// List requests scoped strictly by role, with search, stage filter, overdue filter, and pagination
 router.get('/', authenticate, (req, res) => {
   const stage = String(req.query?.stage || '').trim();
+  const q = String(req.query?.q || '').trim().toLowerCase();
+  const overdueOnly = req.query?.overdue === 'true' || req.query?.overdue === '1';
+
+  const hasPaging = req.query?.page !== undefined || req.query?.limit !== undefined;
+  const page = Math.max(1, parseInt(String(req.query?.page || '1'), 10) || 1);
+  const limit = hasPaging
+    ? Math.min(100, Math.max(1, parseInt(String(req.query?.limit || '20'), 10) || 20))
+    : 1000;
+  const offset = (page - 1) * limit;
+
   const params = [];
-  let sql = `
-    SELECT
-      r.*,
-      s.name AS service_name,
-      s.code AS service_code,
-      s.department,
-      s.sla_days,
-      s.max_agent_fee_inr,
-      c.name AS citizen_name,
-      a.name AS agent_name,
-      (SELECT status FROM escrow_transactions e WHERE e.request_id = r.id ORDER BY e.id DESC LIMIT 1) AS escrow_status,
-      (SELECT COUNT(*) FROM request_documents d WHERE d.request_id = r.id AND d.is_latest = 1 AND d.status = 'flagged') AS flagged_doc_count,
-      (SELECT COUNT(*) FROM request_documents d WHERE d.request_id = r.id AND d.is_latest = 1) AS doc_count,
-      (SELECT COUNT(*) FROM disputes dp WHERE dp.request_id = r.id AND dp.status IN ('open', 'under_review')) AS open_dispute_count
-    FROM requests r
-    JOIN services s ON s.id = r.service_id
-    JOIN users c ON c.id = r.citizen_id
-    LEFT JOIN users a ON a.id = r.agent_id
-    WHERE 1=1
-  `;
+  let whereSql = ' WHERE 1=1';
 
   if (req.user.role === 'citizen') {
-    sql += ' AND r.citizen_id = ?';
+    whereSql += ' AND r.citizen_id = ?';
     params.push(req.user.id);
   } else if (req.user.role === 'agent') {
-    sql += ' AND r.agent_id = ?';
+    whereSql += ' AND r.agent_id = ?';
     params.push(req.user.id);
   }
 
   if (stage && stage !== 'all') {
-    sql += ' AND r.stage = ?';
+    whereSql += ' AND r.stage = ?';
     params.push(stage);
   }
 
-  sql += ' ORDER BY r.id DESC';
-  const rows = db.prepare(sql).all(...params);
-  res.json({ requests: rows });
+  if (q) {
+    whereSql += ' AND (LOWER(r.ref_id) LIKE ? OR LOWER(s.name) LIKE ? OR LOWER(r.district) LIKE ? OR LOWER(r.applicant_name) LIKE ? OR LOWER(r.govt_ack_number) LIKE ?)';
+    const like = `%${q}%`;
+    params.push(like, like, like, like, like);
+  }
+
+  if (overdueOnly) {
+    whereSql += " AND r.stage NOT IN ('issued', 'completed') AND datetime(r.sla_due_at) < datetime('now')";
+  }
+
+  const countRow = db
+    .prepare(`
+      SELECT COUNT(*) AS total
+      FROM requests r
+      JOIN services s ON s.id = r.service_id
+      ${whereSql}
+    `)
+    .get(...params);
+
+  const total = Number(countRow?.total || 0);
+
+  const rows = db
+    .prepare(`
+      SELECT
+        r.*,
+        s.name AS service_name,
+        s.code AS service_code,
+        s.department,
+        s.sla_days,
+        s.max_agent_fee_inr,
+        c.name AS citizen_name,
+        a.name AS agent_name,
+        (SELECT status FROM escrow_transactions e WHERE e.request_id = r.id ORDER BY e.id DESC LIMIT 1) AS escrow_status,
+        (SELECT COALESCE(SUM(refund_amount_inr), 0) FROM escrow_transactions e WHERE e.request_id = r.id) AS refund_amount_inr,
+        (SELECT COUNT(*) FROM request_documents d WHERE d.request_id = r.id AND d.is_latest = 1 AND d.status = 'flagged') AS flagged_doc_count,
+        (SELECT COUNT(*) FROM request_documents d WHERE d.request_id = r.id AND d.is_latest = 1) AS doc_count,
+        (SELECT COUNT(*) FROM disputes dp WHERE dp.request_id = r.id AND dp.status IN ('open', 'under_review')) AS open_dispute_count
+      FROM requests r
+      JOIN services s ON s.id = r.service_id
+      JOIN users c ON c.id = r.citizen_id
+      LEFT JOIN users a ON a.id = r.agent_id
+      ${whereSql}
+      ORDER BY r.id DESC
+      LIMIT ? OFFSET ?
+    `)
+    .all(...params, limit, offset);
+
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  res.json({
+    requests: rows,
+    pagination: { page, limit, total, totalPages },
+  });
 });
 
 // Citizen creates a new request with server-calculated fees and simulated escrow
@@ -185,49 +241,59 @@ router.post('/', authenticate, requireRole('citizen'), (req, res) => {
     ? Math.min(Math.round(requestedAgentFee), Number(service.max_agent_fee_inr))
     : Number(service.max_agent_fee_inr);
   const totalFee = govtFee + agentFee;
-
-  const refId = generateRefId();
   const slaDue = new Date(Date.now() + service.sla_days * 24 * 60 * 60 * 1000).toISOString();
 
-  const info = db.prepare(`
-    INSERT INTO requests (
-      ref_id, citizen_id, service_id, stage, applicant_name, applicant_phone,
-      district, taluk, purpose, notes, govt_fee_inr, agent_fee_inr, total_fee_inr, sla_due_at
-    ) VALUES (?, ?, ?, 'submitted', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    refId, req.user.id, service.id, applicantName, applicantPhone,
-    district, taluk, purpose, notes, govtFee, agentFee, totalFee, slaDue
-  );
+  const requestId = withTransaction(() => {
+    const refId = generateRefId();
+    const info = db.prepare(`
+      INSERT INTO requests (
+        ref_id, citizen_id, service_id, stage, applicant_name, applicant_phone,
+        district, taluk, purpose, notes, govt_fee_inr, agent_fee_inr, total_fee_inr, sla_due_at
+      ) VALUES (?, ?, ?, 'submitted', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      refId, req.user.id, service.id, applicantName, applicantPhone,
+      district, taluk, purpose, notes, govtFee, agentFee, totalFee, slaDue
+    );
 
-  const requestId = info.lastInsertRowid;
+    const newReqId = info.lastInsertRowid;
+    const escRef = generateEscrowRef();
 
-  // Simulated escrow: Initiated -> Held immediately upon submission
-  const escRef = generateEscrowRef();
-  db.prepare(`
-    INSERT INTO escrow_transactions (
-      request_id, payer_id, amount_inr, govt_fee_inr, agent_fee_inr, status, reference_code, notes
-    ) VALUES (?, ?, ?, ?, ?, 'held', ?, ?)
-  `).run(
-    requestId,
-    req.user.id,
-    totalFee,
-    govtFee,
-    agentFee,
-    escRef,
-    'Simulated escrow initiated and held pending certificate issuance.'
-  );
+    db.prepare(`
+      INSERT INTO escrow_transactions (
+        request_id, payer_id, amount_inr, govt_fee_inr, agent_fee_inr, refund_amount_inr, status, reference_code, notes
+      ) VALUES (?, ?, ?, ?, ?, 0, 'held', ?, ?)
+    `).run(
+      newReqId,
+      req.user.id,
+      totalFee,
+      govtFee,
+      agentFee,
+      escRef,
+      'Simulated escrow initiated and held pending certificate issuance.'
+    );
 
-  writeAudit({
-    actor: req.user,
-    action: 'REQUEST_SUBMITTED',
-    entityType: 'request',
-    entityId: refId,
-    details: { service_code: service.code, govt_fee_inr: govtFee, agent_fee_inr: agentFee, total_fee_inr: totalFee, escrow_ref: escRef },
-    req,
+    writeAudit({
+      actor: req.user,
+      action: 'REQUEST_SUBMITTED',
+      entityType: 'request',
+      entityId: refId,
+      details: { service_code: service.code, govt_fee_inr: govtFee, agent_fee_inr: agentFee, total_fee_inr: totalFee, escrow_ref: escRef },
+      req,
+      strict: true,
+    });
+
+    createNotification({
+      userId: req.user.id,
+      requestId: newReqId,
+      type: 'stage_change',
+      title: `Request ${refId} submitted`,
+      message: `${service.name} created with ₹${totalFee} held in simulated escrow.`,
+    });
+
+    return newReqId;
   });
 
-  const hydrated = hydrateRequest(getRequestFullRow(requestId));
-  res.status(201).json({ request: hydrated });
+  res.status(201).json({ request: hydrateRequest(getRequestFullRow(requestId)) });
 });
 
 // Get single request detail with strict ownership check
@@ -250,150 +316,231 @@ router.get('/:id', authenticate, (req, res) => {
 
 // Upload initial document (v1) or single-document v2 re-upload
 router.post('/:id/documents', authenticate, upload.single('file'), (req, res) => {
-  const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
-  if (!request) {
-    return res.status(404).json({ error: 'Request not found' });
-  }
-
-  if (req.user.role === 'citizen' && request.citizen_id !== req.user.id) {
-    return res.status(403).json({ error: 'Forbidden: you cannot upload to another citizen\'s request.' });
-  }
-  if (req.user.role === 'agent' && request.agent_id !== req.user.id) {
-    return res.status(403).json({ error: 'Forbidden: not assigned to this request.' });
-  }
-
-  if (!req.file) {
-    return res.status(400).json({ error: 'Please attach a valid PDF or image file (max 5 MB).' });
-  }
-
-  const docType = String(req.body?.doc_type || 'supporting_doc').trim();
-  const checklistItemId = req.body?.checklist_item_id ? Number(req.body.checklist_item_id) : null;
-
-  const latest = db
-    .prepare('SELECT * FROM request_documents WHERE request_id = ? AND doc_type = ? AND is_latest = 1')
-    .get(request.id, docType);
-
-  if (latest && latest.status === 'approved') {
-    return res.status(409).json({
-      error: 'This document is already approved and locked. Only flagged documents can be re-uploaded.',
-    });
-  }
-
-  const nextVersion = latest ? latest.version + 1 : 1;
-
-  if (latest) {
-    db.prepare('UPDATE request_documents SET is_latest = 0 WHERE id = ?').run(latest.id);
-  }
-
-  const info = db.prepare(`
-    INSERT INTO request_documents (
-      request_id, checklist_item_id, doc_type, version, is_latest,
-      original_name, stored_name, mime_type, size_bytes, status, uploaded_by
-    ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 'pending', ?)
-  `).run(
-    request.id,
-    checklistItemId ?? latest?.checklist_item_id ?? null,
-    docType,
-    nextVersion,
-    sanitizeFilename(req.file.originalname),
-    req.file.filename,
-    req.file.mimetype,
-    req.file.size,
-    req.user.id
-  );
-
-  // If this was a v2+ re-upload and no other flagged docs remain, move request back to doc_review
-  if (nextVersion > 1 && request.stage === 'action_required') {
-    const remainingFlagged = db
-      .prepare("SELECT COUNT(*) AS count FROM request_documents WHERE request_id = ? AND is_latest = 1 AND status = 'flagged'")
-      .get(request.id);
-    if ((remainingFlagged?.count ?? 0) === 0) {
-      db.prepare("UPDATE requests SET stage = 'doc_review', updated_at = datetime('now') WHERE id = ?")
-        .run(request.id);
+  const uploadedPath = req.file?.path;
+  try {
+    const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
+    if (!request) {
+      safeUnlink(uploadedPath);
+      return res.status(404).json({ error: 'Request not found' });
     }
+
+    if (req.user.role === 'citizen' && request.citizen_id !== req.user.id) {
+      safeUnlink(uploadedPath);
+      return res.status(403).json({ error: "Forbidden: you cannot upload to another citizen's request." });
+    }
+    if (req.user.role === 'agent' && request.agent_id !== req.user.id) {
+      safeUnlink(uploadedPath);
+      return res.status(403).json({ error: 'Forbidden: not assigned to this request.' });
+    }
+
+    if (isUploadLocked(request.stage)) {
+      safeUnlink(uploadedPath);
+      return res.status(409).json({
+        error: `Document uploads are locked once a request is ${request.stage}.`,
+      });
+    }
+
+    if (!req.file) {
+      return res.status(400).json({ error: 'Please attach a valid PDF or image file (max 5 MB).' });
+    }
+
+    const sig = validateFileSignature(req.file.path, req.file.mimetype);
+    if (!sig.valid) {
+      safeUnlink(uploadedPath);
+      return res.status(400).json({ error: sig.error });
+    }
+
+    const docType = String(req.body?.doc_type || 'supporting_doc').trim();
+    const rawChecklistItemId = req.body?.checklist_item_id ? Number(req.body.checklist_item_id) : null;
+
+    const uploadedVersion = withTransaction(() => {
+      const latest = db
+        .prepare('SELECT * FROM request_documents WHERE request_id = ? AND doc_type = ? AND is_latest = 1')
+        .get(request.id, docType);
+
+      if (latest && latest.status === 'approved') {
+        const lockErr = new Error('This document is already approved and locked. Only flagged documents can be re-uploaded.');
+        lockErr.status = 409;
+        throw lockErr;
+      }
+
+      const resolvedChecklistId = rawChecklistItemId ?? latest?.checklist_item_id ?? (() => {
+        const match = db
+          .prepare('SELECT id FROM service_checklist_items WHERE service_id = ? AND doc_type = ? AND is_active = 1 LIMIT 1')
+          .get(request.service_id, docType);
+        return match?.id ?? null;
+      })();
+
+      const nextVersion = latest ? latest.version + 1 : 1;
+
+      if (latest) {
+        db.prepare('UPDATE request_documents SET is_latest = 0 WHERE id = ?').run(latest.id);
+      }
+
+      const info = db.prepare(`
+        INSERT INTO request_documents (
+          request_id, checklist_item_id, doc_type, version, is_latest,
+          original_name, stored_name, mime_type, size_bytes, status, uploaded_by
+        ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 'pending', ?)
+      `).run(
+        request.id,
+        resolvedChecklistId,
+        docType,
+        nextVersion,
+        sanitizeFilename(req.file.originalname),
+        req.file.filename,
+        sig.detectedMime || req.file.mimetype,
+        req.file.size,
+        req.user.id
+      );
+
+      // If this was a v2+ re-upload and no other flagged docs remain, move request back to doc_review
+      if (nextVersion > 1 && request.stage === 'action_required') {
+        const remainingFlagged = db
+          .prepare("SELECT COUNT(*) AS count FROM request_documents WHERE request_id = ? AND is_latest = 1 AND status = 'flagged'")
+          .get(request.id);
+        if ((remainingFlagged?.count ?? 0) === 0 && canTransitionStage(request.stage, 'doc_review')) {
+          db.prepare("UPDATE requests SET stage = 'doc_review', updated_at = datetime('now') WHERE id = ?")
+            .run(request.id);
+          if (request.agent_id) {
+            createNotification({
+              userId: request.agent_id,
+              requestId: request.id,
+              type: 'stage_change',
+              title: `${request.ref_id}: v${nextVersion} re-uploaded`,
+              message: `All flagged documents updated for ${request.ref_id}. Ready for review.`,
+            });
+          }
+        }
+      }
+
+      writeAudit({
+        actor: req.user,
+        action: nextVersion > 1 ? 'DOCUMENT_REUPLOADED' : 'DOCUMENT_UPLOADED',
+        entityType: 'request_document',
+        entityId: info.lastInsertRowid,
+        details: { ref_id: request.ref_id, doc_type: docType, version: nextVersion },
+        req,
+        strict: true,
+      });
+
+      return nextVersion;
+    });
+
+    res.status(201).json({ request: hydrateRequest(getRequestFullRow(request.id)), uploaded_version: uploadedVersion });
+  } catch (err) {
+    safeUnlink(uploadedPath);
+    return handleHttpError(res, err);
   }
-
-  writeAudit({
-    actor: req.user,
-    action: nextVersion > 1 ? 'DOCUMENT_REUPLOADED' : 'DOCUMENT_UPLOADED',
-    entityType: 'request_document',
-    entityId: info.lastInsertRowid,
-    details: { ref_id: request.ref_id, doc_type: docType, version: nextVersion },
-    req,
-  });
-
-  const hydrated = hydrateRequest(getRequestFullRow(request.id));
-  res.status(201).json({ request: hydrated, uploaded_version: nextVersion });
 });
 
 // Verified Agent claims an open request from the marketplace (409 on race/conflict)
 router.post('/:id/claim', authenticate, requireVerifiedAgent, (req, res) => {
-  const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
-  if (!request) {
-    return res.status(404).json({ error: 'Request not found' });
+  try {
+    withTransaction(() => {
+      const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
+      if (!request) {
+        const e = new Error('Request not found');
+        e.status = 404;
+        throw e;
+      }
+      if (request.agent_id !== null || !canTransitionStage(request.stage, 'assigned')) {
+        const e = new Error('This request has already been claimed by another agent.');
+        e.status = 409;
+        throw e;
+      }
+
+      const result = db.prepare(`
+        UPDATE requests
+        SET agent_id = ?, stage = 'assigned', assigned_at = datetime('now'), updated_at = datetime('now')
+        WHERE id = ? AND agent_id IS NULL AND stage = 'submitted'
+      `).run(req.user.id, request.id);
+
+      if (result.changes === 0) {
+        const e = new Error('Request could not be claimed due to a concurrent update.');
+        e.status = 409;
+        throw e;
+      }
+
+      db.prepare(`
+        UPDATE escrow_transactions SET payee_id = ?, updated_at = datetime('now')
+        WHERE request_id = ? AND status IN ('initiated', 'held')
+      `).run(req.user.id, request.id);
+
+      writeAudit({
+        actor: req.user,
+        action: 'REQUEST_CLAIMED',
+        entityType: 'request',
+        entityId: request.ref_id,
+        details: { agent_id: req.user.id },
+        req,
+        strict: true,
+      });
+
+      createNotification({
+        userId: request.citizen_id,
+        requestId: request.id,
+        type: 'stage_change',
+        title: `${request.ref_id} assigned to agent`,
+        message: `${req.user.name} claimed your request and will begin document review.`,
+      });
+    });
+
+    res.json({ request: hydrateRequest(getRequestFullRow(req.params.id)) });
+  } catch (err) {
+    return handleHttpError(res, err);
   }
-  if (request.agent_id !== null || request.stage !== 'submitted') {
-    return res.status(409).json({ error: 'This request has already been claimed by another agent.' });
-  }
-
-  const result = db.prepare(`
-    UPDATE requests
-    SET agent_id = ?, stage = 'assigned', assigned_at = datetime('now'), updated_at = datetime('now')
-    WHERE id = ? AND agent_id IS NULL AND stage = 'submitted'
-  `).run(req.user.id, request.id);
-
-  if (result.changes === 0) {
-    return res.status(409).json({ error: 'Request could not be claimed due to a concurrent update.' });
-  }
-
-  // Attach payee to active escrow transaction
-  db.prepare(`
-    UPDATE escrow_transactions SET payee_id = ?, updated_at = datetime('now')
-    WHERE request_id = ? AND status IN ('initiated', 'held')
-  `).run(req.user.id, request.id);
-
-  writeAudit({
-    actor: req.user,
-    action: 'REQUEST_CLAIMED',
-    entityType: 'request',
-    entityId: request.ref_id,
-    details: { agent_id: req.user.id },
-    req,
-  });
-
-  res.json({ request: hydrateRequest(getRequestFullRow(request.id)) });
 });
 
 // Agent moves assigned request to doc_review
 router.post('/:id/start-review', authenticate, requireVerifiedAgent, (req, res) => {
-  const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
-  if (!request) return res.status(404).json({ error: 'Request not found' });
-  if (request.agent_id !== req.user.id) return res.status(403).json({ error: 'Forbidden: not assigned to you.' });
-  if (request.stage !== 'assigned') return res.status(409).json({ error: 'Request is not in assigned stage.' });
+  try {
+    withTransaction(() => {
+      const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
+      if (!request) {
+        const e = new Error('Request not found');
+        e.status = 404;
+        throw e;
+      }
+      if (request.agent_id !== req.user.id) {
+        const e = new Error('Forbidden: not assigned to you.');
+        e.status = 403;
+        throw e;
+      }
+      if (!canTransitionStage(request.stage, 'doc_review') || request.stage !== 'assigned') {
+        const e = new Error(`Cannot start review from stage "${request.stage}".`);
+        e.status = 409;
+        throw e;
+      }
 
-  db.prepare("UPDATE requests SET stage = 'doc_review', updated_at = datetime('now') WHERE id = ?").run(request.id);
+      db.prepare("UPDATE requests SET stage = 'doc_review', updated_at = datetime('now') WHERE id = ?").run(request.id);
 
-  writeAudit({
-    actor: req.user,
-    action: 'STAGE_DOC_REVIEW',
-    entityType: 'request',
-    entityId: request.ref_id,
-    req,
-  });
+      writeAudit({
+        actor: req.user,
+        action: 'STAGE_DOC_REVIEW',
+        entityType: 'request',
+        entityId: request.ref_id,
+        req,
+        strict: true,
+      });
 
-  res.json({ request: hydrateRequest(getRequestFullRow(request.id)) });
+      createNotification({
+        userId: request.citizen_id,
+        requestId: request.id,
+        type: 'stage_change',
+        title: `${request.ref_id} entered document review`,
+        message: 'Your facilitator is inspecting the uploaded documents.',
+      });
+    });
+
+    res.json({ request: hydrateRequest(getRequestFullRow(req.params.id)) });
+  } catch (err) {
+    return handleHttpError(res, err);
+  }
 });
 
 // Agent reviews individual document (approve or flag)
 router.patch('/:id/documents/:docId/review', authenticate, requireVerifiedAgent, (req, res) => {
-  const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
-  if (!request) return res.status(404).json({ error: 'Request not found' });
-  if (request.agent_id !== req.user.id) return res.status(403).json({ error: 'Forbidden: not assigned to you.' });
-
-  const doc = db.prepare('SELECT * FROM request_documents WHERE id = ? AND request_id = ?').get(req.params.docId, request.id);
-  if (!doc) return res.status(404).json({ error: 'Document not found' });
-  if (!doc.is_latest) return res.status(409).json({ error: 'Only the latest version of a document can be reviewed.' });
-
   const decision = req.body?.status;
   const note = String(req.body?.note || '').trim();
   if (!['approved', 'flagged'].includes(decision)) {
@@ -403,225 +550,458 @@ router.patch('/:id/documents/:docId/review', authenticate, requireVerifiedAgent,
     return res.status(400).json({ error: 'Please provide a clear reason when flagging a document.' });
   }
 
-  db.prepare(`
-    UPDATE request_documents
-    SET status = ?, reviewer_note = ?, reviewed_by = ?, reviewed_at = datetime('now')
-    WHERE id = ?
-  `).run(decision, note, req.user.id, doc.id);
+  try {
+    withTransaction(() => {
+      const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
+      if (!request) {
+        const e = new Error('Request not found');
+        e.status = 404;
+        throw e;
+      }
+      if (request.agent_id !== req.user.id) {
+        const e = new Error('Forbidden: not assigned to you.');
+        e.status = 403;
+        throw e;
+      }
+      if (!isReviewAllowed(request.stage)) {
+        const e = new Error(`Document reviews are locked while request is in stage "${request.stage}".`);
+        e.status = 409;
+        throw e;
+      }
 
-  if (decision === 'flagged') {
-    db.prepare("UPDATE requests SET stage = 'action_required', updated_at = datetime('now') WHERE id = ?").run(request.id);
-  } else if (request.stage === 'assigned') {
-    db.prepare("UPDATE requests SET stage = 'doc_review', updated_at = datetime('now') WHERE id = ?").run(request.id);
+      const doc = db.prepare('SELECT * FROM request_documents WHERE id = ? AND request_id = ?').get(req.params.docId, request.id);
+      if (!doc) {
+        const e = new Error('Document not found');
+        e.status = 404;
+        throw e;
+      }
+      if (!doc.is_latest) {
+        const e = new Error('Only the latest version of a document can be reviewed.');
+        e.status = 409;
+        throw e;
+      }
+
+      db.prepare(`
+        UPDATE request_documents
+        SET status = ?, reviewer_note = ?, reviewed_by = ?, reviewed_at = datetime('now')
+        WHERE id = ?
+      `).run(decision, note, req.user.id, doc.id);
+
+      if (decision === 'flagged') {
+        if (request.stage !== 'action_required' && !canTransitionStage(request.stage, 'action_required')) {
+          const e = new Error(`Cannot flag document from stage "${request.stage}".`);
+          e.status = 409;
+          throw e;
+        }
+        db.prepare("UPDATE requests SET stage = 'action_required', updated_at = datetime('now') WHERE id = ?").run(request.id);
+        createNotification({
+          userId: request.citizen_id,
+          requestId: request.id,
+          type: 'doc_flagged',
+          title: `Action required on ${request.ref_id}`,
+          message: `Document "${doc.doc_type}" (v${doc.version}) was flagged: ${note}`,
+        });
+      } else if (request.stage === 'assigned' && canTransitionStage(request.stage, 'doc_review')) {
+        db.prepare("UPDATE requests SET stage = 'doc_review', updated_at = datetime('now') WHERE id = ?").run(request.id);
+        createNotification({
+          userId: request.citizen_id,
+          requestId: request.id,
+          type: 'stage_change',
+          title: `${request.ref_id} in document review`,
+          message: `Document "${doc.doc_type}" (v${doc.version}) approved.`,
+        });
+      }
+
+      writeAudit({
+        actor: req.user,
+        action: decision === 'approved' ? 'DOCUMENT_APPROVED' : 'DOCUMENT_FLAGGED',
+        entityType: 'request_document',
+        entityId: doc.id,
+        details: { ref_id: request.ref_id, doc_type: doc.doc_type, version: doc.version, note },
+        req,
+        strict: true,
+      });
+    });
+
+    res.json({ request: hydrateRequest(getRequestFullRow(req.params.id)) });
+  } catch (err) {
+    return handleHttpError(res, err);
   }
-
-  writeAudit({
-    actor: req.user,
-    action: decision === 'approved' ? 'DOCUMENT_APPROVED' : 'DOCUMENT_FLAGGED',
-    entityType: 'request_document',
-    entityId: doc.id,
-    details: { ref_id: request.ref_id, doc_type: doc.doc_type, version: doc.version, note },
-    req,
-  });
-
-  res.json({ request: hydrateRequest(getRequestFullRow(request.id)) });
 });
 
 // Agent submits Govt Portal Acknowledgement number -> govt_processing
 router.post('/:id/govt-ack', authenticate, requireVerifiedAgent, (req, res) => {
-  const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
-  if (!request) return res.status(404).json({ error: 'Request not found' });
-  if (request.agent_id !== req.user.id) return res.status(403).json({ error: 'Forbidden: not assigned to you.' });
-  if (!['assigned', 'doc_review', 'govt_processing'].includes(request.stage)) {
-    return res.status(409).json({ error: `Cannot submit government acknowledgement from stage "${request.stage}".` });
-  }
-
-  const flagged = db
-    .prepare("SELECT COUNT(*) AS count FROM request_documents WHERE request_id = ? AND is_latest = 1 AND status = 'flagged'")
-    .get(request.id);
-  if ((flagged?.count ?? 0) > 0) {
-    return res.status(409).json({ error: 'Resolve all flagged documents before submitting to the government portal.' });
-  }
-
   const ackNumber = String(req.body?.govt_ack_number || '').trim().toUpperCase();
   if (ackNumber.length < 4) {
     return res.status(400).json({ error: 'Please enter a valid government acknowledgement number.' });
   }
 
-  db.prepare(`
-    UPDATE requests
-    SET govt_ack_number = ?, govt_ack_date = datetime('now'), stage = 'govt_processing', updated_at = datetime('now')
-    WHERE id = ?
-  `).run(ackNumber, request.id);
+  try {
+    withTransaction(() => {
+      const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
+      if (!request) {
+        const e = new Error('Request not found');
+        e.status = 404;
+        throw e;
+      }
+      if (request.agent_id !== req.user.id) {
+        const e = new Error('Forbidden: not assigned to you.');
+        e.status = 403;
+        throw e;
+      }
+      if (!canTransitionStage(request.stage, 'govt_processing')) {
+        const e = new Error(`Cannot submit government acknowledgement from stage "${request.stage}". Complete document review first.`);
+        e.status = 409;
+        throw e;
+      }
 
-  writeAudit({
-    actor: req.user,
-    action: 'GOVT_ACK_RECORDED',
-    entityType: 'request',
-    entityId: request.ref_id,
-    details: { govt_ack_number: ackNumber },
-    req,
-  });
+      // 1. Block if any latest uploaded doc is flagged or still pending
+      const unapprovedDocs = db
+        .prepare("SELECT doc_type, status FROM request_documents WHERE request_id = ? AND is_latest = 1 AND status != 'approved'")
+        .all(request.id);
+      if (unapprovedDocs.length > 0) {
+        const e = new Error(`All uploaded documents must be approved before government submission. Unapproved: ${unapprovedDocs.map((d) => `${d.doc_type} (${d.status})`).join(', ')}.`);
+        e.status = 409;
+        throw e;
+      }
 
-  res.json({ request: hydrateRequest(getRequestFullRow(request.id)) });
+      // 2. Require every active mandatory checklist item to have an approved latest document
+      const requiredItems = db
+        .prepare('SELECT id, doc_type, label FROM service_checklist_items WHERE service_id = ? AND is_required = 1 AND is_active = 1')
+        .all(request.service_id);
+      const approvedDocs = db
+        .prepare("SELECT checklist_item_id, doc_type FROM request_documents WHERE request_id = ? AND is_latest = 1 AND status = 'approved'")
+        .all(request.id);
+
+      const missing = requiredItems.filter(
+        (item) => !approvedDocs.some((d) => d.checklist_item_id === item.id || d.doc_type === item.doc_type)
+      );
+      if (missing.length > 0) {
+        const e = new Error(`Missing approved mandatory document(s): ${missing.map((m) => m.label).join(', ')}.`);
+        e.status = 409;
+        throw e;
+      }
+
+      db.prepare(`
+        UPDATE requests
+        SET govt_ack_number = ?, govt_ack_date = datetime('now'), stage = 'govt_processing', updated_at = datetime('now')
+        WHERE id = ?
+      `).run(ackNumber, request.id);
+
+      writeAudit({
+        actor: req.user,
+        action: 'GOVT_ACK_RECORDED',
+        entityType: 'request',
+        entityId: request.ref_id,
+        details: { govt_ack_number: ackNumber },
+        req,
+        strict: true,
+      });
+
+      createNotification({
+        userId: request.citizen_id,
+        requestId: request.id,
+        type: 'stage_change',
+        title: `${request.ref_id} submitted to government portal`,
+        message: `Acknowledgement No.: ${ackNumber}.`,
+      });
+    });
+
+    res.json({ request: hydrateRequest(getRequestFullRow(req.params.id)) });
+  } catch (err) {
+    return handleHttpError(res, err);
+  }
 });
 
-// Agent issues final certificate PDF -> issued
+// Agent issues final certificate PDF/image -> issued (ONLY from govt_processing, MUST have file)
 router.post('/:id/issue', authenticate, requireVerifiedAgent, upload.single('certificate'), (req, res) => {
-  const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
-  if (!request) return res.status(404).json({ error: 'Request not found' });
-  if (request.agent_id !== req.user.id) return res.status(403).json({ error: 'Forbidden: not assigned to you.' });
-  if (!['govt_processing', 'doc_review'].includes(request.stage)) {
-    return res.status(409).json({ error: `Certificate cannot be issued from stage "${request.stage}".` });
+  const uploadedPath = req.file?.path;
+  try {
+    const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
+    if (!request) {
+      safeUnlink(uploadedPath);
+      return res.status(404).json({ error: 'Request not found' });
+    }
+    if (request.agent_id !== req.user.id) {
+      safeUnlink(uploadedPath);
+      return res.status(403).json({ error: 'Forbidden: not assigned to you.' });
+    }
+    if (!canTransitionStage(request.stage, 'issued')) {
+      safeUnlink(uploadedPath);
+      return res.status(409).json({
+        error: `Certificate can only be issued from stage "govt_processing" (current: "${request.stage}").`,
+      });
+    }
+
+    const certNumber = String(req.body?.certificate_number || '').trim().toUpperCase();
+    if (certNumber.length < 4) {
+      safeUnlink(uploadedPath);
+      return res.status(400).json({ error: 'Please provide the issued certificate number.' });
+    }
+
+    if (!req.file) {
+      return res.status(400).json({ error: 'A certificate PDF or image file is required to issue a request.' });
+    }
+
+    const sig = validateFileSignature(req.file.path, req.file.mimetype);
+    if (!sig.valid) {
+      safeUnlink(uploadedPath);
+      return res.status(400).json({ error: sig.error });
+    }
+
+    withTransaction(() => {
+      db.prepare(`
+        UPDATE requests
+        SET certificate_number = ?,
+            certificate_file_path = ?,
+            certificate_file_name = ?,
+            certificate_file_mime = ?,
+            stage = 'issued',
+            issued_at = datetime('now'),
+            updated_at = datetime('now')
+        WHERE id = ?
+      `).run(
+        certNumber,
+        req.file.filename,
+        sanitizeFilename(req.file.originalname),
+        sig.detectedMime || req.file.mimetype,
+        request.id
+      );
+
+      writeAudit({
+        actor: req.user,
+        action: 'CERTIFICATE_ISSUED',
+        entityType: 'request',
+        entityId: request.ref_id,
+        details: { certificate_number: certNumber, has_file: true },
+        req,
+        strict: true,
+      });
+
+      createNotification({
+        userId: request.citizen_id,
+        requestId: request.id,
+        type: 'stage_change',
+        title: `Certificate issued for ${request.ref_id}`,
+        message: `Certificate ${certNumber} is ready. Confirm receipt to release simulated escrow.`,
+      });
+    });
+
+    res.json({ request: hydrateRequest(getRequestFullRow(request.id)) });
+  } catch (err) {
+    safeUnlink(uploadedPath);
+    return handleHttpError(res, err);
   }
-
-  const certNumber = String(req.body?.certificate_number || '').trim().toUpperCase();
-  if (certNumber.length < 4) {
-    return res.status(400).json({ error: 'Please provide the issued certificate number.' });
-  }
-
-  const filePath = req.file ? req.file.filename : request.certificate_file_path;
-  const fileName = req.file ? sanitizeFilename(req.file.originalname) : request.certificate_file_name;
-  const fileMime = req.file ? req.file.mimetype : request.certificate_file_mime;
-
-  db.prepare(`
-    UPDATE requests
-    SET certificate_number = ?,
-        certificate_file_path = ?,
-        certificate_file_name = ?,
-        certificate_file_mime = ?,
-        stage = 'issued',
-        issued_at = datetime('now'),
-        updated_at = datetime('now')
-    WHERE id = ?
-  `).run(certNumber, filePath, fileName, fileMime, request.id);
-
-  writeAudit({
-    actor: req.user,
-    action: 'CERTIFICATE_ISSUED',
-    entityType: 'request',
-    entityId: request.ref_id,
-    details: { certificate_number: certNumber, has_file: Boolean(req.file) },
-    req,
-  });
-
-  res.json({ request: hydrateRequest(getRequestFullRow(request.id)) });
 });
 
 // Citizen confirms receipt -> completed & escrow released
 router.post('/:id/complete', authenticate, requireRole('citizen', 'admin'), (req, res) => {
-  const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
-  if (!request) return res.status(404).json({ error: 'Request not found' });
-  if (req.user.role === 'citizen' && request.citizen_id !== req.user.id) {
-    return res.status(403).json({ error: 'Forbidden: only the requesting citizen can confirm completion.' });
+  try {
+    withTransaction(() => {
+      const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
+      if (!request) {
+        const e = new Error('Request not found');
+        e.status = 404;
+        throw e;
+      }
+      if (req.user.role === 'citizen' && request.citizen_id !== req.user.id) {
+        const e = new Error('Forbidden: only the requesting citizen can confirm completion.');
+        e.status = 403;
+        throw e;
+      }
+      if (!canTransitionStage(request.stage, 'completed')) {
+        const e = new Error(`Only issued requests can be marked completed (current: "${request.stage}").`);
+        e.status = 409;
+        throw e;
+      }
+
+      const openDispute = db
+        .prepare("SELECT id FROM disputes WHERE request_id = ? AND status IN ('open', 'under_review') LIMIT 1")
+        .get(request.id);
+      if (openDispute) {
+        const e = new Error('Cannot complete request or release escrow while a dispute is open.');
+        e.status = 409;
+        throw e;
+      }
+
+      const finalizedEscrow = db
+        .prepare("SELECT status FROM escrow_transactions WHERE request_id = ? AND status IN ('refunded', 'partially_refunded') LIMIT 1")
+        .get(request.id);
+
+      const updReq = db.prepare("UPDATE requests SET stage = 'completed', completed_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND stage = 'issued'")
+        .run(request.id);
+      if (updReq.changes === 0) {
+        const e = new Error('Request completion conflicted with a concurrent update.');
+        e.status = 409;
+        throw e;
+      }
+
+      let releasedCount = 0;
+      if (!finalizedEscrow) {
+        const escRes = db.prepare(`
+          UPDATE escrow_transactions
+          SET status = 'released', notes = 'Simulated escrow released upon citizen confirmation.', updated_at = datetime('now')
+          WHERE request_id = ? AND status IN ('initiated', 'held')
+        `).run(request.id);
+        releasedCount = escRes.changes;
+      }
+
+      if (request.agent_id) {
+        db.prepare('UPDATE agent_profiles SET completed_count = completed_count + 1 WHERE user_id = ?').run(request.agent_id);
+        createNotification({
+          userId: request.agent_id,
+          requestId: request.id,
+          type: 'stage_change',
+          title: `${request.ref_id} completed`,
+          message: releasedCount > 0
+            ? `Citizen confirmed receipt. Simulated escrow of ₹${request.agent_fee_inr} released.`
+            : 'Citizen confirmed receipt.',
+        });
+      }
+
+      writeAudit({
+        actor: req.user,
+        action: 'REQUEST_COMPLETED_ESCROW_RELEASED',
+        entityType: 'request',
+        entityId: request.ref_id,
+        details: { released_agent_fee: releasedCount > 0 ? request.agent_fee_inr : 0 },
+        req,
+        strict: true,
+      });
+    });
+
+    res.json({ request: hydrateRequest(getRequestFullRow(req.params.id)) });
+  } catch (err) {
+    return handleHttpError(res, err);
   }
-  if (request.stage !== 'issued') {
-    return res.status(409).json({ error: 'Only issued requests can be marked completed.' });
-  }
-
-  db.prepare("UPDATE requests SET stage = 'completed', completed_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")
-    .run(request.id);
-
-  db.prepare(`
-    UPDATE escrow_transactions
-    SET status = 'released', notes = 'Simulated escrow released upon citizen confirmation.', updated_at = datetime('now')
-    WHERE request_id = ? AND status IN ('initiated', 'held')
-  `).run(request.id);
-
-  if (request.agent_id) {
-    db.prepare('UPDATE agent_profiles SET completed_count = completed_count + 1 WHERE user_id = ?').run(request.agent_id);
-  }
-
-  writeAudit({
-    actor: req.user,
-    action: 'REQUEST_COMPLETED_ESCROW_RELEASED',
-    entityType: 'request',
-    entityId: request.ref_id,
-    details: { released_agent_fee: request.agent_fee_inr },
-    req,
-  });
-
-  res.json({ request: hydrateRequest(getRequestFullRow(request.id)) });
 });
 
 // Citizen rates completed/issued request
 router.post('/:id/rating', authenticate, requireRole('citizen'), (req, res) => {
-  const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
-  if (!request) return res.status(404).json({ error: 'Request not found' });
-  if (request.citizen_id !== req.user.id) return res.status(403).json({ error: 'Forbidden' });
-  if (!['issued', 'completed'].includes(request.stage)) {
-    return res.status(409).json({ error: 'Ratings are allowed only after certificate issuance.' });
-  }
-  if (!request.agent_id) {
-    return res.status(409).json({ error: 'No agent assigned to rate.' });
-  }
-
   const score = Number(req.body?.score);
   const comment = String(req.body?.comment || '').trim().slice(0, 500);
   if (!Number.isInteger(score) || score < 1 || score > 5) {
     return res.status(400).json({ error: 'Score must be an integer between 1 and 5.' });
   }
 
-  const existing = db.prepare('SELECT id FROM ratings WHERE request_id = ?').get(request.id);
-  if (existing) {
-    return res.status(409).json({ error: 'You have already rated this request.' });
+  try {
+    withTransaction(() => {
+      const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
+      if (!request) {
+        const e = new Error('Request not found');
+        e.status = 404;
+        throw e;
+      }
+      if (request.citizen_id !== req.user.id) {
+        const e = new Error('Forbidden');
+        e.status = 403;
+        throw e;
+      }
+      if (!['issued', 'completed'].includes(request.stage)) {
+        const e = new Error('Ratings are allowed only after certificate issuance.');
+        e.status = 409;
+        throw e;
+      }
+      if (!request.agent_id) {
+        const e = new Error('No agent assigned to rate.');
+        e.status = 409;
+        throw e;
+      }
+
+      const existing = db.prepare('SELECT id FROM ratings WHERE request_id = ?').get(request.id);
+      if (existing) {
+        const e = new Error('You have already rated this request.');
+        e.status = 409;
+        throw e;
+      }
+
+      db.prepare(`
+        INSERT INTO ratings (request_id, citizen_id, agent_id, score, comment)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(request.id, req.user.id, request.agent_id, score, comment);
+
+      const avg = db.prepare('SELECT AVG(score) AS avg_score FROM ratings WHERE agent_id = ?').get(request.agent_id);
+      db.prepare('UPDATE agent_profiles SET avg_rating = ? WHERE user_id = ?')
+        .run(Number((avg?.avg_score || 0).toFixed(2)), request.agent_id);
+
+      writeAudit({
+        actor: req.user,
+        action: 'AGENT_RATED',
+        entityType: 'request',
+        entityId: request.ref_id,
+        details: { score, agent_id: request.agent_id },
+        req,
+        strict: true,
+      });
+    });
+
+    res.status(201).json({ request: hydrateRequest(getRequestFullRow(req.params.id)) });
+  } catch (err) {
+    return handleHttpError(res, err);
   }
-
-  db.prepare(`
-    INSERT INTO ratings (request_id, citizen_id, agent_id, score, comment)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(request.id, req.user.id, request.agent_id, score, comment);
-
-  const avg = db.prepare('SELECT AVG(score) AS avg_score FROM ratings WHERE agent_id = ?').get(request.agent_id);
-  db.prepare('UPDATE agent_profiles SET avg_rating = ? WHERE user_id = ?')
-    .run(Number((avg?.avg_score || 0).toFixed(2)), request.agent_id);
-
-  writeAudit({
-    actor: req.user,
-    action: 'AGENT_RATED',
-    entityType: 'request',
-    entityId: request.ref_id,
-    details: { score, agent_id: request.agent_id },
-    req,
-  });
-
-  res.status(201).json({ request: hydrateRequest(getRequestFullRow(request.id)) });
 });
 
 // Citizen opens a dispute
 router.post('/:id/dispute', authenticate, requireRole('citizen'), (req, res) => {
-  const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
-  if (!request) return res.status(404).json({ error: 'Request not found' });
-  if (request.citizen_id !== req.user.id) return res.status(403).json({ error: 'Forbidden' });
-
   const reason = String(req.body?.reason || '').trim();
   const description = String(req.body?.description || '').trim();
   if (reason.length < 3) {
     return res.status(400).json({ error: 'Please select or enter a dispute reason.' });
   }
 
-  const openExisting = db
-    .prepare("SELECT id FROM disputes WHERE request_id = ? AND status IN ('open', 'under_review')")
-    .get(request.id);
-  if (openExisting) {
-    return res.status(409).json({ error: 'An active dispute is already open for this request.' });
+  try {
+    withTransaction(() => {
+      const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(req.params.id);
+      if (!request) {
+        const e = new Error('Request not found');
+        e.status = 404;
+        throw e;
+      }
+      if (request.citizen_id !== req.user.id) {
+        const e = new Error('Forbidden');
+        e.status = 403;
+        throw e;
+      }
+
+      const openExisting = db
+        .prepare("SELECT id FROM disputes WHERE request_id = ? AND status IN ('open', 'under_review')")
+        .get(request.id);
+      if (openExisting) {
+        const e = new Error('An active dispute is already open for this request.');
+        e.status = 409;
+        throw e;
+      }
+
+      const info = db.prepare(`
+        INSERT INTO disputes (request_id, opened_by, reason, description, status)
+        VALUES (?, ?, ?, ?, 'open')
+      `).run(request.id, req.user.id, reason, description);
+
+      writeAudit({
+        actor: req.user,
+        action: 'DISPUTE_OPENED',
+        entityType: 'dispute',
+        entityId: info.lastInsertRowid,
+        details: { ref_id: request.ref_id, reason },
+        req,
+        strict: true,
+      });
+
+      if (request.agent_id) {
+        createNotification({
+          userId: request.agent_id,
+          requestId: request.id,
+          type: 'dispute',
+          title: `Dispute opened on ${request.ref_id}`,
+          message: reason,
+        });
+      }
+    });
+
+    res.status(201).json({ request: hydrateRequest(getRequestFullRow(req.params.id)) });
+  } catch (err) {
+    return handleHttpError(res, err);
   }
-
-  const info = db.prepare(`
-    INSERT INTO disputes (request_id, opened_by, reason, description, status)
-    VALUES (?, ?, ?, ?, 'open')
-  `).run(request.id, req.user.id, reason, description);
-
-  writeAudit({
-    actor: req.user,
-    action: 'DISPUTE_OPENED',
-    entityType: 'dispute',
-    entityId: info.lastInsertRowid,
-    details: { ref_id: request.ref_id, reason },
-    req,
-  });
-
-  res.status(201).json({ request: hydrateRequest(getRequestFullRow(request.id)) });
 });
 
 // Citizen escrow ledger

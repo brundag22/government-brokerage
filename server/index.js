@@ -13,6 +13,7 @@ import requestsRoutes from './routes/requests.js';
 import agentRoutes from './routes/agent.js';
 import adminRoutes from './routes/admin.js';
 import documentRoutes from './routes/documents.js';
+import notificationRoutes from './routes/notifications.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -41,6 +42,7 @@ app.use('/api/requests', requestsRoutes);
 app.use('/api/agent', agentRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/documents', documentRoutes);
+app.use('/api/notifications', notificationRoutes);
 
 // Explicitly block sensitive server/config paths from ever being served
 const BLOCKED_PATH_RE = /^\/(\.env|\.git|server\.js|package(-lock)?\.json|Procfile|Staticfile|vite\.config\.js|server(\/|$)|db(\/|$)|routes(\/|$)|data(\/|$)|uploads(\/|$)|src(\/|$)|node_modules(\/|$))/i;

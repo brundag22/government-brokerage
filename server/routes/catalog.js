@@ -35,7 +35,7 @@ router.get('/services', (req, res) => {
 
   const services = db.prepare(sql).all(...params);
   const chkStmt = db.prepare(
-    'SELECT id, service_id, doc_type, label, description, is_required, accepted_formats, sort_order FROM service_checklist_items WHERE service_id = ? ORDER BY sort_order ASC, id ASC'
+    'SELECT id, service_id, doc_type, label, description, is_required, accepted_formats, sort_order FROM service_checklist_items WHERE service_id = ? AND is_active = 1 ORDER BY sort_order ASC, id ASC'
   );
 
   for (const svc of services) {
@@ -60,7 +60,7 @@ router.get('/services/:id', (req, res) => {
     return res.status(404).json({ error: 'Service not found' });
   }
   svc.checklist = db
-    .prepare('SELECT id, service_id, doc_type, label, description, is_required, accepted_formats, sort_order FROM service_checklist_items WHERE service_id = ? ORDER BY sort_order ASC, id ASC')
+    .prepare('SELECT id, service_id, doc_type, label, description, is_required, accepted_formats, sort_order FROM service_checklist_items WHERE service_id = ? AND is_active = 1 ORDER BY sort_order ASC, id ASC')
     .all(svc.id);
   svc.max_total_fee_inr = svc.govt_fee_inr + svc.max_agent_fee_inr;
 
