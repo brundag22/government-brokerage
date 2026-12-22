@@ -1,1 +1,96 @@
-# government-brokerage
+# GovBridge
+
+**Transparent, fee-capped civic certificate facilitation platform** built with Node.js, Express, built-in SQLite (`node:sqlite` with foreign keys and WAL mode), JWT, bcryptjs, Multer, `node-xlsx`, React 18 + Vite, and Chart.js.
+
+Dual-deployable:
+- **Live Backend Mode**: Express + `node:sqlite` starting cleanly with **First-Admin Setup**.
+- **Static Demo Mode (`docs/`)**: Self-contained Vite bundle with `Staticfile` (`root: docs`) and a `localStorage` backend emulator pre-loaded with realistic Karnataka sample records for GitHub Pages and Wasmer Edge.
+
+> **Disclaimer:** GovBridge uses **simulated escrow** for demonstration purposes and is an independent open-source civic facilitation platform **not affiliated with or endorsed by any government agency**.
+
+---
+
+## Tech Stack
+
+- **Backend**: Node.js `>=22.5`, Express, `node:sqlite` (`DatabaseSync`, `PRAGMA foreign_keys = ON`, `PRAGMA journal_mode = WAL`), `jsonwebtoken`, `bcryptjs`, `multer` (private RBAC-gated uploads, PDF/JPEG/PNG/WebP up to 5 MB), `node-xlsx`, `qrcode`
+- **Frontend**: React 18, Vite 6, Chart.js 4, `lucide-react`, Vanilla CSS (restrained civic glassmorphism)
+- **Design**: Deep slate obsidian dark theme (`#070B14`) with persisted light mode toggle, two-layer frosted glass surfaces (`backdrop-filter: blur(18px)`), civic teal (`#0D9488`) & steel-blue accents, `Inter` + `JetBrains Mono` (`tabular-nums`), skeleton loaders, print-ready SVG QR acknowledgement receipts
+
+---
+
+## Normalized 11-Table SQLite Schema
+
+1. `users` — Citizen, Agent, and Admin accounts
+2. `agent_profiles` — Facilitator license, district, KYC status, rating, completed count
+3. `service_categories` — Grouped certificate categories
+4. `services` — Statutory govt fee, server-enforced max agent fee cap, SLA days
+5. `service_checklist_items` — Per-service required/optional document rules
+6. `requests` — 7-stage lifecycle (`submitted` → `assigned` → `doc_review` → `action_required` → `govt_processing` → `issued` → `completed`)
+7. `request_documents` — Versioned uploads (`v1`, `v2`, ...) with `is_latest` and locked approved files
+8. `escrow_transactions` — Simulated escrow ledger (`initiated` → `held` → `released` / `refunded`)
+9. `ratings` — Unique 1–5 citizen reviews per completed request
+10. `disputes` — Escalated issues resolved by Admin refund desk
+11. `audit_logs` — Immutable append-only audit trail
+
+---
+
+## Quick Start (Live Backend Mode)
+
+```bash
+npm install
+npm run build
+npm start
+```
+
+Open `http://localhost:3001`. On first launch, GovBridge presents the **First-Admin Setup** screen. Optionally check **Load starter fee-capped service definitions** to populate the catalog (zero mock users or requests are seeded in live mode).
+
+### Development Mode
+
+Run the API and Vite dev server in two terminals:
+
+```bash
+npm run dev:server   # Express API on http://localhost:3001
+npm run dev          # Vite dev server on http://localhost:5173 (proxied /api)
+```
+
+---
+
+## Static Demo Bundle (`docs/` for Wasmer Edge & GitHub Pages)
+
+```bash
+npm run build:docs
+```
+
+This builds the static demo bundle into `docs/` (with relative `./` base path). The repository root includes `Staticfile`:
+
+```yaml
+root: docs
+```
+
+Demo accounts (password: `demo`):
+- Citizen: `citizen@govbridge.demo`
+- Verified Agent: `agent@govbridge.demo`
+- Admin: `admin@govbridge.demo`
+
+---
+
+## Core Role Workflows
+
+- **Citizen**: Transparent fee-capped catalog, 4-step request wizard, 7-stage tracker, single-document `v2` re-upload without losing approved files, simulated escrow ledger, agent ratings, disputes, certificate PDF download, and print-ready SVG QR acknowledgement receipts.
+- **Agent**: Admin-gated KYC onboarding, open request marketplace with 409 conflict protection, Kanban / List SLA queue, split-screen document workbench (zoom, rotate, approve/flag per file), government acknowledgement entry, certificate PDF issuance, and earnings view.
+- **Admin**: 3 Chart.js analytics dashboards, service/fee/checklist manager, KYC verification queue, force-reassign & dispute refund desk, multi-sheet `.xlsx` exports (live backend) / CSV summary (demo mode), and immutable audit log with JSON inspection.
+- **Public**: PII-free Reference ID verification exposing only status metadata, masked references, and escrow status.
+
+---
+
+## Environment Variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PORT` | `3001` | HTTP server port |
+| `JWT_SECRET` | dev fallback | Secret key for signing JWT tokens (set in production) |
+| `GOVBRIDGE_DB_PATH` | `server/data/govbridge.sqlite` | Path to SQLite database file |
+
+## License
+
+MIT

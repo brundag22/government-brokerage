@@ -1,0 +1,145 @@
+// Optional starter service catalog preset (categories, fee-capped services & checklists only).
+// Contains NO mock users, requests, transactions, ratings, or audit records.
+export const KARNATAKA_CATALOG_PRESET = [
+  {
+    name: 'Revenue Certificates',
+    slug: 'revenue',
+    description: 'Nadakacheri & Revenue Department statutory certificates.',
+    sort_order: 1,
+    services: [
+      {
+        code: 'KA-INC-01',
+        name: 'Income Certificate',
+        department: 'Revenue Department (Nadakacheri)',
+        description: 'Official certification of annual household income for scholarships, housing, and welfare schemes.',
+        govt_fee_inr: 25,
+        max_agent_fee_inr: 150,
+        sla_days: 7,
+        checklist: [
+          { doc_type: 'aadhaar_id', label: 'Aadhaar Card / Identity Proof', description: 'Clear front and back scan of applicant Aadhaar.', is_required: 1 },
+          { doc_type: 'address_proof', label: 'Ration Card / Address Proof', description: 'Valid BPL/APL ration card or utility bill.', is_required: 1 },
+          { doc_type: 'income_proof', label: 'Salary Slip / Self-Declaration', description: 'Employer pay slip or signed income declaration form.', is_required: 1 },
+        ],
+      },
+      {
+        code: 'KA-DOM-01',
+        name: 'Domicile / Residence Certificate',
+        department: 'Revenue Department (Nadakacheri)',
+        description: 'Proof of continuous residence in Karnataka for education quotas and state employment.',
+        govt_fee_inr: 25,
+        max_agent_fee_inr: 160,
+        sla_days: 7,
+        checklist: [
+          { doc_type: 'aadhaar_id', label: 'Aadhaar Card', description: 'Applicant identity verification document.', is_required: 1 },
+          { doc_type: 'residence_proof', label: 'Electricity Bill / Rental Agreement', description: 'Recent utility bill or registered lease.', is_required: 1 },
+          { doc_type: 'study_or_voter', label: 'Voter ID / Study Certificate', description: 'Supporting proof of residence duration.', is_required: 1 },
+        ],
+      },
+      {
+        code: 'KA-CAS-01',
+        name: 'Caste & Income Certificate',
+        department: 'Revenue Department (Nadakacheri)',
+        description: 'Combined statutory certificate required for reservation and educational benefits.',
+        govt_fee_inr: 40,
+        max_agent_fee_inr: 180,
+        sla_days: 10,
+        checklist: [
+          { doc_type: 'aadhaar_id', label: 'Aadhaar Card', description: 'Applicant Aadhaar copy.', is_required: 1 },
+          { doc_type: 'parent_tc', label: 'School TC / Caste Record', description: 'Applicant or parent school transfer certificate.', is_required: 1 },
+          { doc_type: 'ration_card', label: 'Ration Card', description: 'Household ration card showing family members.', is_required: 1 },
+        ],
+      },
+    ],
+  },
+  {
+    name: 'Civil Registration',
+    slug: 'civil',
+    description: 'Birth, death, and marriage registration extracts.',
+    sort_order: 2,
+    services: [
+      {
+        code: 'KA-BIR-01',
+        name: 'Birth Certificate Extract',
+        department: 'Urban Local Bodies / e-JanMa',
+        description: 'Certified copy of a registered birth record issued by the municipal registrar.',
+        govt_fee_inr: 50,
+        max_agent_fee_inr: 200,
+        sla_days: 5,
+        checklist: [
+          { doc_type: 'hospital_record', label: 'Hospital Discharge / Birth Slip', description: 'Issued by the attending hospital or PHC.', is_required: 1 },
+          { doc_type: 'parents_id', label: 'Parents Identity Proof', description: 'Aadhaar or passport copy of both parents.', is_required: 1 },
+        ],
+      },
+      {
+        code: 'KA-MAR-01',
+        name: 'Marriage Registration Certificate',
+        department: 'Sub-Registrar / Kaveri 2.0',
+        description: 'Official marriage registration facilitation and certified extract collection.',
+        govt_fee_inr: 100,
+        max_agent_fee_inr: 350,
+        sla_days: 12,
+        checklist: [
+          { doc_type: 'couple_id', label: 'Age & Identity Proof (Both)', description: 'SSLC marks card, passport, or Aadhaar.', is_required: 1 },
+          { doc_type: 'wedding_card', label: 'Wedding Invitation / Proof', description: 'Invitation card or religious ceremony certificate.', is_required: 1 },
+          { doc_type: 'witness_id', label: 'Witness ID Proofs', description: 'Identity documents of two witnesses.', is_required: 1 },
+        ],
+      },
+    ],
+  },
+  {
+    name: 'Land & Property',
+    slug: 'land',
+    description: 'Bhoomi RTC, encumbrance, and property mutation extracts.',
+    sort_order: 3,
+    services: [
+      {
+        code: 'KA-ENC-01',
+        name: 'Encumbrance Certificate (EC Form 15)',
+        department: 'Department of Stamps & Registration',
+        description: 'Verified transaction history of an immovable property for legal and loan purposes.',
+        govt_fee_inr: 120,
+        max_agent_fee_inr: 300,
+        sla_days: 6,
+        checklist: [
+          { doc_type: 'sale_deed', label: 'Registered Sale Deed / Khata', description: 'Copy showing schedule, survey, and SRO details.', is_required: 1 },
+          { doc_type: 'owner_id', label: 'Applicant ID Proof', description: 'Aadhaar or PAN card of applicant.', is_required: 1 },
+        ],
+      },
+      {
+        code: 'KA-RTC-01',
+        name: 'Certified RTC / Pahani Extract',
+        department: 'Revenue Department (Bhoomi)',
+        description: 'Digitally signed land record extract showing ownership, extent, and crop details.',
+        govt_fee_inr: 30,
+        max_agent_fee_inr: 140,
+        sla_days: 4,
+        checklist: [
+          { doc_type: 'survey_details', label: 'Survey Number & Village Record', description: 'Previous RTC, mutation copy, or tax receipt.', is_required: 1 },
+          { doc_type: 'aadhaar_id', label: 'Applicant Aadhaar Card', description: 'Identity proof of requester.', is_required: 1 },
+        ],
+      },
+    ],
+  },
+  {
+    name: 'Social Welfare & Senior',
+    slug: 'welfare',
+    description: 'Senior citizen, widow, and disability identity certificates.',
+    sort_order: 4,
+    services: [
+      {
+        code: 'KA-SEN-01',
+        name: 'Senior Citizen Identity Card',
+        department: 'Dept. for Empowerment of Senior Citizens',
+        description: 'State-issued senior citizen card for travel, banking, and healthcare concessions.',
+        govt_fee_inr: 50,
+        max_agent_fee_inr: 160,
+        sla_days: 7,
+        checklist: [
+          { doc_type: 'age_proof', label: 'Age Proof (60+ Years)', description: 'Aadhaar, PAN, passport, or birth record.', is_required: 1 },
+          { doc_type: 'photo_id', label: 'Passport-size Photograph', description: 'Recent color photograph of applicant.', is_required: 1 },
+          { doc_type: 'blood_group', label: 'Blood Group Report', description: 'Optional lab slip for card printing.', is_required: 0 },
+        ],
+      },
+    ],
+  },
+];

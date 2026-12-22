@@ -1,0 +1,15 @@
+node_modules/
+dist/
+data/
+uploads/
+server/data/
+server/uploads/
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+.DS_Store
