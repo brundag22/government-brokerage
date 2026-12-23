@@ -1,17 +1,32 @@
 import React, { useState } from 'react';
-import { ShieldCheck, Sun, Moon, LogOut, Menu, X, RotateCcw } from 'lucide-react';
+import { ShieldCheck, Sun, Moon, LogOut, Menu, X, RotateCcw, Languages } from 'lucide-react';
 import { NotificationBell } from './NotificationBell.jsx';
+import { useI18n } from '../lib/i18n.jsx';
 
 export function Navbar({ user, theme, demoMode = false, onToggleTheme, onLogout, onNavigate, onDemoLogin, onResetDemo }) {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const { t, toggleLang } = useI18n();
 
   return (
     <header className="navbar">
+      <div
+        style={{
+          background: 'rgba(15, 23, 42, 0.72)',
+          borderBottom: '1px solid var(--border-hairline)',
+          fontSize: 11,
+          color: 'var(--text-secondary)',
+          padding: '4px 0',
+          textAlign: 'center',
+        }}
+      >
+        <div className="container">{t('nonGovBanner')}</div>
+      </div>
+
       {demoMode && (
         <div className="demo-ribbon">
           <div className="container demo-ribbon-inner">
             <span className="text-xs">
-              <strong>Static Demo Mode</strong> · Karnataka sample records stored locally in your browser.
+              <strong>Explicit Demo Mode</strong> · Sample Karnataka records stored locally in your browser.
             </span>
             <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => onDemoLogin('citizen')}>
@@ -38,7 +53,7 @@ export function Navbar({ user, theme, demoMode = false, onToggleTheme, onLogout,
           </div>
           <div>
             <span className="brand-name">GovBridge</span>
-            <span className="brand-sub">Civic Certificate Facilitation</span>
+            <span className="brand-sub">{t('brandSub')}</span>
           </div>
         </div>
 
@@ -46,13 +61,13 @@ export function Navbar({ user, theme, demoMode = false, onToggleTheme, onLogout,
           {!user && (
             <>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => onNavigate('landing')}>
-                Overview & Verify
+                {t('overviewVerify')}
               </button>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => onNavigate('login')}>
-                Sign In
+                {t('signIn')}
               </button>
               <button type="button" className="btn btn-primary btn-sm" onClick={() => onNavigate('register')}>
-                Create Account
+                {t('createAccount')}
               </button>
             </>
           )}
@@ -61,20 +76,29 @@ export function Navbar({ user, theme, demoMode = false, onToggleTheme, onLogout,
               <span className="badge badge-teal" style={{ textTransform: 'capitalize' }}>
                 {user.role}
               </span>
-              <span className="text-sm text-secondary" style={{ maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <span className="text-sm text-secondary" style={{ maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {user.name}
               </span>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => onNavigate('verify')}>
-                Verify Ref ID
+                {t('verifyRef')}
               </button>
               <button type="button" className="btn btn-secondary btn-sm" onClick={onLogout}>
-                <LogOut size={14} /> Sign Out
+                <LogOut size={14} /> {t('signOut')}
               </button>
             </>
           )}
         </nav>
 
         <div className="nav-actions">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={toggleLang}
+            aria-label="Switch language between English and Kannada"
+            title="Switch English / ಕನ್ನಡ"
+          >
+            <Languages size={14} /> {t('langToggle')}
+          </button>
           {user && <NotificationBell user={user} />}
           <button
             type="button"
@@ -100,9 +124,9 @@ export function Navbar({ user, theme, demoMode = false, onToggleTheme, onLogout,
         <div style={{ borderTop: '1px solid var(--border-hairline)', padding: '12px 20px' }} className="stack-sm">
           {!user ? (
             <>
-              <button type="button" className="btn btn-secondary" onClick={() => { onNavigate('landing'); setMobileOpen(false); }}>Overview & Verify</button>
-              <button type="button" className="btn btn-secondary" onClick={() => { onNavigate('login'); setMobileOpen(false); }}>Sign In</button>
-              <button type="button" className="btn btn-primary" onClick={() => { onNavigate('register'); setMobileOpen(false); }}>Create Account</button>
+              <button type="button" className="btn btn-secondary" onClick={() => { onNavigate('landing'); setMobileOpen(false); }}>{t('overviewVerify')}</button>
+              <button type="button" className="btn btn-secondary" onClick={() => { onNavigate('login'); setMobileOpen(false); }}>{t('signIn')}</button>
+              <button type="button" className="btn btn-primary" onClick={() => { onNavigate('register'); setMobileOpen(false); }}>{t('createAccount')}</button>
             </>
           ) : (
             <>
@@ -110,8 +134,8 @@ export function Navbar({ user, theme, demoMode = false, onToggleTheme, onLogout,
                 <span className="text-sm">{user.name}</span>
                 <span className="badge badge-teal" style={{ textTransform: 'capitalize' }}>{user.role}</span>
               </div>
-              <button type="button" className="btn btn-secondary" onClick={() => { onNavigate('verify'); setMobileOpen(false); }}>Verify Ref ID</button>
-              <button type="button" className="btn btn-danger" onClick={() => { onLogout(); setMobileOpen(false); }}>Sign Out</button>
+              <button type="button" className="btn btn-secondary" onClick={() => { onNavigate('verify'); setMobileOpen(false); }}>{t('verifyRef')}</button>
+              <button type="button" className="btn btn-danger" onClick={() => { onLogout(); setMobileOpen(false); }}>{t('signOut')}</button>
             </>
           )}
         </div>

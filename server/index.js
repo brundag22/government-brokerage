@@ -4,7 +4,7 @@ import cors from 'cors';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { initDatabase } from './db.js';
+import { db, initDatabase, UPLOADS_DIR } from './db.js';
 import setupRoutes from './routes/setup.js';
 import authRoutes from './routes/auth.js';
 import catalogRoutes from './routes/catalog.js';
@@ -14,6 +14,7 @@ import agentRoutes from './routes/agent.js';
 import adminRoutes from './routes/admin.js';
 import documentRoutes from './routes/documents.js';
 import notificationRoutes from './routes/notifications.js';
+import paymentRoutes, { razorpayWebhookHandler } from './routes/payments.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -26,11 +27,36 @@ const PORT = Number(process.env.PORT || 5000);
 const HOST = process.env.HOST || '0.0.0.0';
 
 app.use(cors());
+
+// Mount raw-body Razorpay webhook BEFORE express.json() so HMAC signature matches exact payload bytes
+app.post(
+  '/api/payments/webhook',
+  express.raw({ type: 'application/json', limit: '1mb' }),
+  razorpayWebhookHandler
+);
+
 app.use(express.json({ limit: '2mb' }));
 
-// Health check
+// Health check verifying SQLite connectivity and writable uploads storage
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'govbridge-api', timestamp: new Date().toISOString() });
+  try {
+    db.prepare('SELECT 1 AS ok').get();
+    fs.accessSync(UPLOADS_DIR, fs.constants.W_OK);
+    res.json({
+      ok: true,
+      service: 'govbridge-api',
+      db: 'ok',
+      uploads: 'writable',
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    res.status(503).json({
+      ok: false,
+      service: 'govbridge-api',
+      error: err.message || 'Unhealthy storage state',
+      timestamp: new Date().toISOString(),
+    });
+  }
 });
 
 // Mount API routes
@@ -43,9 +69,10 @@ app.use('/api/agent', agentRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/documents', documentRoutes);
 app.use('/api/notifications', notificationRoutes);
+app.use('/api/payments', paymentRoutes);
 
 // Explicitly block sensitive server/config paths from ever being served
-const BLOCKED_PATH_RE = /^\/(\.env|\.git|server\.js|package(-lock)?\.json|Procfile|Staticfile|vite\.config\.js|server(\/|$)|db(\/|$)|routes(\/|$)|data(\/|$)|uploads(\/|$)|src(\/|$)|node_modules(\/|$))/i;
+const BLOCKED_PATH_RE = /^\/(\.env|\.git|server\.js|package(-lock)?\.json|Procfile|Staticfile|Dockerfile|render\.yaml|vite\.config\.js|scripts(\/|$)|server(\/|$)|db(\/|$)|routes(\/|$)|data(\/|$)|uploads(\/|$)|backups(\/|$)|src(\/|$)|tests(\/|$)|node_modules(\/|$))/i;
 app.use((req, res, next) => {
   if (BLOCKED_PATH_RE.test(req.path)) {
     return res.status(404).json({ error: 'Not found' });

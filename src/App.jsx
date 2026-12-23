@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useCallback } from 'react';
+import { ServerCrash, RefreshCw } from 'lucide-react';
 import {
   apiRequest,
   getToken,
@@ -10,47 +11,85 @@ import {
 import { Navbar } from './components/Navbar.jsx';
 import { Footer } from './components/Footer.jsx';
 import { ToastStack } from './components/Toast.jsx';
-import { FirstAdminSetup, LoginView, RegisterView } from './components/AuthViews.jsx';
+import {
+  FirstAdminSetup,
+  LoginView,
+  RegisterView,
+  ForgotPasswordView,
+  ResetPasswordView,
+  VerifyEmailView,
+} from './components/AuthViews.jsx';
 import { LandingPage } from './pages/LandingPage.jsx';
+import { ServiceDetailPage } from './pages/ServiceDetailPage.jsx';
 import { CitizenPortal } from './pages/CitizenPortal.jsx';
 import { AgentPortal } from './pages/AgentPortal.jsx';
 import { AdminPortal } from './pages/AdminPortal.jsx';
 
 const THEME_KEY = 'govbridge_theme';
-const VALID_VIEWS = new Set(['landing', 'login', 'register', 'verify', 'portal']);
+const VALID_VIEWS = new Set([
+  'landing',
+  'login',
+  'register',
+  'forgot-password',
+  'reset-password',
+  'verify-email',
+  'verify',
+  'service',
+  'portal',
+]);
 
-function parseHashView() {
-  const raw = (window.location.hash || '').replace(/^#\/?/, '').split('?')[0].toLowerCase();
-  if (!raw) return 'landing';
-  return VALID_VIEWS.has(raw) ? raw : 'landing';
+function parseHashRoute() {
+  const full = (window.location.hash || '').replace(/^#\/?/, '');
+  const [pathPart, queryPart] = full.split('?');
+  const params = new URLSearchParams(queryPart || '');
+  const segs = (pathPart || '').split('/').filter(Boolean);
+
+  if (segs[0] === 'services' && segs[1]) {
+    return { view: 'service', serviceKey: decodeURIComponent(segs[1]), token: '' };
+  }
+  const candidate = (segs[0] || '').toLowerCase();
+  if (!candidate || !VALID_VIEWS.has(candidate)) {
+    return { view: 'landing', serviceKey: '', token: params.get('token') || '' };
+  }
+  return { view: candidate, serviceKey: '', token: params.get('token') || '' };
 }
 
-function setHashView(nextView) {
-  const target = nextView === 'landing' ? '#/' : `#/${nextView}`;
-  if (window.location.hash !== target) {
-    window.location.hash = target;
-  }
+function buildHash(view, { serviceKey = '', token = '' } = {}) {
+  if (view === 'service' && serviceKey) return `#/services/${encodeURIComponent(serviceKey)}`;
+  if (view === 'landing') return '#/';
+  if (token) return `#/${view}?token=${encodeURIComponent(token)}`;
+  return `#/${view}`;
 }
 
 export default function App() {
   const [theme, setTheme] = useState(() => {
     try { return localStorage.getItem(THEME_KEY) || 'dark'; } catch { return 'dark'; }
   });
-  const [demoMode, setDemoMode] = useState(false);
+  const demoMode = isDemoMode();
+  const [serverError, setServerError] = useState('');
   const [user, setUser] = useState(null);
   const [needsSetup, setNeedsSetup] = useState(false);
-  const [view, setViewState] = useState(() => parseHashView());
+  const [route, setRoute] = useState(() => parseHashRoute());
+  const [pendingApplyService, setPendingApplyService] = useState(null);
   const [booting, setBooting] = useState(true);
   const [toasts, setToasts] = useState([]);
 
-  const setView = useCallback((nextView) => {
+  const navigate = useCallback((nextView, opts = {}) => {
     const safeView = VALID_VIEWS.has(nextView) ? nextView : 'landing';
-    setViewState(safeView);
-    setHashView(safeView);
+    const nextRoute = {
+      view: safeView,
+      serviceKey: opts.serviceKey || '',
+      token: opts.token || '',
+    };
+    setRoute(nextRoute);
+    const targetHash = buildHash(safeView, nextRoute);
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
   }, []);
 
   useEffect(() => {
-    const onHashChange = () => setViewState(parseHashView());
+    const onHashChange = () => setRoute(parseHashRoute());
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
@@ -76,12 +115,17 @@ export default function App() {
 
   const bootstrap = useCallback(async () => {
     setBooting(true);
+    setServerError('');
     try {
-      const live = await probeBackendHealth();
-      setDemoMode(!live);
+      const health = await probeBackendHealth();
+      if (!health.ok) {
+        setServerError(health.error || 'Cannot reach the GovBridge server.');
+        setBooting(false);
+        return;
+      }
 
       const setup = await apiRequest('/api/setup/status');
-      if (setup.needsSetup && live) {
+      if (setup.needsSetup && !demoMode) {
         setNeedsSetup(true);
         setBooting(false);
         return;
@@ -93,22 +137,29 @@ export default function App() {
         try {
           const me = await apiRequest('/api/auth/me');
           setUser(me.user);
-          if (parseHashView() !== 'verify') setView('portal');
-        } catch {
+          const cur = parseHashRoute().view;
+          if (!['verify', 'service', 'verify-email', 'reset-password'].includes(cur)) {
+            navigate('portal');
+          }
+        } catch (err) {
+          if (err?.isNetworkError) {
+            setServerError(err.message);
+            setBooting(false);
+            return;
+          }
           setToken('');
           setUser(null);
-          if (parseHashView() === 'portal') setView('landing');
+          if (parseHashRoute().view === 'portal') navigate('landing');
         }
-      } else if (parseHashView() === 'portal') {
-        setView('login');
+      } else if (parseHashRoute().view === 'portal') {
+        navigate('login');
       }
     } catch (err) {
-      setDemoMode(isDemoMode());
-      addToast(err.message || 'Could not initialize GovBridge.', 'error');
+      setServerError(err.message || 'Cannot reach the GovBridge server. Please retry.');
     } finally {
       setBooting(false);
     }
-  }, [addToast, setView]);
+  }, [demoMode, navigate]);
 
   useEffect(() => {
     bootstrap();
@@ -118,17 +169,19 @@ export default function App() {
     setToken(token);
     setUser(userObj);
     setNeedsSetup(false);
-    setView('portal');
+    navigate('portal');
   };
 
   const handleLogout = () => {
     setToken('');
     setUser(null);
-    setView('landing');
+    setPendingApplyService(null);
+    navigate('landing');
     addToast('Signed out.', 'info');
   };
 
   const handleDemoLogin = async (role) => {
+    if (!demoMode) return;
     try {
       const email = `${role}@govbridge.demo`;
       const data = await apiRequest('/api/auth/login', {
@@ -143,10 +196,11 @@ export default function App() {
   };
 
   const handleResetDemo = () => {
+    if (!demoMode) return;
     resetDemoData();
     setToken('');
     setUser(null);
-    setView('landing');
+    navigate('landing');
     addToast('Demo Karnataka dataset reset to initial state.', 'ok');
   };
 
@@ -157,6 +211,21 @@ export default function App() {
     } catch { /* ignore */ }
   };
 
+  const handleOpenService = (svcOrCode) => {
+    const key = typeof svcOrCode === 'string' ? svcOrCode : (svcOrCode?.code || String(svcOrCode?.id || ''));
+    if (key) navigate('service', { serviceKey: key });
+  };
+
+  const handleStartApply = (svc) => {
+    if (!user) {
+      setPendingApplyService(svc);
+      navigate('login');
+      return;
+    }
+    setPendingApplyService(svc);
+    navigate('portal');
+  };
+
   return (
     <>
       <Navbar
@@ -165,7 +234,7 @@ export default function App() {
         demoMode={demoMode}
         onToggleTheme={toggleTheme}
         onLogout={handleLogout}
-        onNavigate={setView}
+        onNavigate={navigate}
         onDemoLogin={handleDemoLogin}
         onResetDemo={handleResetDemo}
       />
@@ -176,24 +245,95 @@ export default function App() {
             <div className="skeleton" style={{ height: 180, width: '100%' }} />
             <div className="skeleton" style={{ height: 120, width: '100%' }} />
           </div>
+        ) : serverError && !demoMode ? (
+          <div className="container" style={{ maxWidth: 560, margin: '40px auto' }}>
+            <div className="glass-elevated stack" style={{ padding: 28, textAlign: 'center', alignItems: 'center' }} role="alert">
+              <div
+                style={{
+                  width: 48,
+                  height: 48,
+                  borderRadius: 12,
+                  background: 'var(--status-danger-soft)',
+                  color: 'var(--status-danger)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <ServerCrash size={24} />
+              </div>
+              <h1 style={{ fontSize: 22 }}>Server Unavailable</h1>
+              <p className="text-sm text-secondary" style={{ maxWidth: 440 }}>{serverError}</p>
+              <p className="text-xs text-muted" style={{ maxWidth: 440 }}>
+                GovBridge is running in <strong>Live Mode</strong> and will not switch to sample demo data automatically.
+              </p>
+              <button type="button" className="btn btn-primary" onClick={bootstrap}>
+                <RefreshCw size={15} /> Retry Connection
+              </button>
+            </div>
+          </div>
         ) : needsSetup && !user ? (
           <div className="container">
             <FirstAdminSetup onSuccess={handleAuthSuccess} onToast={addToast} />
           </div>
-        ) : view === 'verify' ? (
-          <LandingPage demoMode={demoMode} onNavigate={setView} onDemoLogin={handleDemoLogin} verifyOnly />
-        ) : !user && view === 'login' ? (
+        ) : route.view === 'service' ? (
+          <ServiceDetailPage
+            serviceKey={route.serviceKey}
+            user={user}
+            onBack={() => navigate(user ? 'portal' : 'landing')}
+            onStartApply={handleStartApply}
+          />
+        ) : route.view === 'verify-email' ? (
           <div className="container">
-            <LoginView demoMode={demoMode} onSuccess={handleAuthSuccess} onSwitchRegister={() => setView('register')} onDemoLogin={handleDemoLogin} onToast={addToast} />
+            <VerifyEmailView
+              initialToken={route.token}
+              onDone={() => { refreshUser(); navigate(user ? 'portal' : 'login'); }}
+              onToast={addToast}
+            />
           </div>
-        ) : !user && view === 'register' ? (
+        ) : route.view === 'forgot-password' ? (
           <div className="container">
-            <RegisterView onSuccess={handleAuthSuccess} onSwitchLogin={() => setView('login')} onToast={addToast} />
+            <ForgotPasswordView
+              onSwitchLogin={() => navigate('login')}
+              onGoReset={(tok) => navigate('reset-password', { token: tok })}
+              onToast={addToast}
+            />
+          </div>
+        ) : route.view === 'reset-password' ? (
+          <div className="container">
+            <ResetPasswordView
+              initialToken={route.token}
+              onSwitchLogin={() => navigate('login')}
+              onToast={addToast}
+            />
+          </div>
+        ) : route.view === 'verify' ? (
+          <LandingPage demoMode={demoMode} onNavigate={navigate} onOpenService={handleOpenService} onDemoLogin={handleDemoLogin} verifyOnly />
+        ) : !user && route.view === 'login' ? (
+          <div className="container">
+            <LoginView
+              demoMode={demoMode}
+              onSuccess={handleAuthSuccess}
+              onSwitchRegister={() => navigate('register')}
+              onForgotPassword={() => navigate('forgot-password')}
+              onDemoLogin={handleDemoLogin}
+              onToast={addToast}
+            />
+          </div>
+        ) : !user && route.view === 'register' ? (
+          <div className="container">
+            <RegisterView onSuccess={handleAuthSuccess} onSwitchLogin={() => navigate('login')} onToast={addToast} />
           </div>
         ) : !user ? (
-          <LandingPage demoMode={demoMode} onNavigate={setView} onDemoLogin={handleDemoLogin} />
+          <LandingPage demoMode={demoMode} onNavigate={navigate} onOpenService={handleOpenService} onDemoLogin={handleDemoLogin} />
         ) : user.role === 'citizen' ? (
-          <CitizenPortal user={user} onToast={addToast} />
+          <CitizenPortal
+            user={user}
+            initialApplyService={pendingApplyService}
+            onConsumeInitialApply={() => setPendingApplyService(null)}
+            onOpenService={handleOpenService}
+            onToast={addToast}
+          />
         ) : user.role === 'agent' ? (
           <AgentPortal user={user} onUserRefresh={refreshUser} onToast={addToast} />
         ) : (

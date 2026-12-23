@@ -12,8 +12,13 @@ import { Modal } from '../components/Modal.jsx';
 import { ReceiptModal } from '../components/ReceiptModal.jsx';
 import { DocWorkbench } from '../components/DocWorkbench.jsx';
 import { Pagination } from '../components/Pagination.jsx';
+import { NextActionBanner } from '../components/NextActionBanner.jsx';
+import { MessageThread } from '../components/MessageThread.jsx';
+import { getNextAction } from '../lib/nextAction.js';
+import { useI18n } from '../lib/i18n.jsx';
 
-export function CitizenPortal({ user, onToast }) {
+export function CitizenPortal({ user, initialApplyService = null, onConsumeInitialApply, onOpenService, onToast }) {
+  const { t } = useI18n();
   const [tab, setTab] = useState('requests');
   const [categories, setCategories] = useState([]);
   const [services, setServices] = useState([]);
@@ -41,6 +46,7 @@ export function CitizenPortal({ user, onToast }) {
     purpose: '',
     notes: '',
   });
+  const [dynamicFormData, setDynamicFormData] = useState({});
   const [wizardFiles, setWizardFiles] = useState({});
   const [submitting, setSubmitting] = useState(false);
 
@@ -89,6 +95,17 @@ export function CitizenPortal({ user, onToast }) {
     loadAll();
   }, [loadAll]);
 
+  useEffect(() => {
+    if (initialApplyService) {
+      setSelectedService(initialApplyService);
+      setWizardStep(1);
+      setDynamicFormData({});
+      setWizardFiles({});
+      setWizardOpen(true);
+      onConsumeInitialApply?.();
+    }
+  }, [initialApplyService, onConsumeInitialApply]);
+
   const openRequestDetail = async (id) => {
     try {
       const data = await apiRequest(`/api/requests/${id}`);
@@ -101,6 +118,7 @@ export function CitizenPortal({ user, onToast }) {
   const startWizardWith = (svc) => {
     setSelectedService(svc);
     setWizardStep(1);
+    setDynamicFormData({});
     setWizardFiles({});
     setWizardOpen(true);
   };
@@ -114,6 +132,8 @@ export function CitizenPortal({ user, onToast }) {
         body: {
           service_id: selectedService.id,
           ...wizardForm,
+          form_data: dynamicFormData,
+          defer_payment: false,
         },
       });
       const reqId = created.request.id;
@@ -586,6 +606,37 @@ export function CitizenPortal({ user, onToast }) {
                   <label htmlFor="wiz-notes">Additional Notes for Facilitator</label>
                   <textarea id="wiz-notes" className="textarea" value={wizardForm.notes} onChange={(e) => setWizardForm({ ...wizardForm, notes: e.target.value })} />
                 </div>
+                {Array.isArray(selectedService.form_schema) && selectedService.form_schema.map((field) => (
+                  <div key={field.name} className="field">
+                    <label htmlFor={`dyn-${field.name}`}>
+                      {field.label}{field.required ? ' *' : ''}
+                    </label>
+                    {field.type === 'select' ? (
+                      <select
+                        id={`dyn-${field.name}`}
+                        className="select"
+                        required={Boolean(field.required)}
+                        value={dynamicFormData[field.name] ?? ''}
+                        onChange={(e) => setDynamicFormData((prev) => ({ ...prev, [field.name]: e.target.value }))}
+                      >
+                        <option value="">Select option...</option>
+                        {(field.options || []).map((opt) => (
+                          <option key={opt} value={opt}>{opt}</option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        id={`dyn-${field.name}`}
+                        type={field.type === 'number' ? 'number' : field.type === 'date' ? 'date' : 'text'}
+                        min={field.min}
+                        className="input"
+                        required={Boolean(field.required)}
+                        value={dynamicFormData[field.name] ?? ''}
+                        onChange={(e) => setDynamicFormData((prev) => ({ ...prev, [field.name]: e.target.value }))}
+                      />
+                    )}
+                  </div>
+                ))}
               </div>
             )}
 
@@ -726,20 +777,37 @@ export function CitizenPortal({ user, onToast }) {
                 <div className="text-sm">{activeReq.agent_name || 'In Marketplace'}</div>
               </div>
               <div className="glass-card" style={{ padding: 12 }}>
-                <div className="text-xs text-muted">Server-Calculated Total</div>
+                <div className="text-xs text-muted">Total ({t('testMoneyLabel')})</div>
                 <div className="mono text-sm">{formatINR(activeReq.total_fee_inr)}</div>
               </div>
             </div>
 
-            {/* Confirm Completion / Escrow Release */}
+            {(() => {
+              const next = getNextAction(activeReq, 'citizen');
+              return (
+                <NextActionBanner
+                  statusLabel={next.statusLabel}
+                  whoActsNext={next.whoActsNext}
+                  hint={next.hint}
+                  tone={next.tone}
+                  ctaLabel={next.ctaAction === 'complete' ? next.ctaLabel : null}
+                  onAction={next.ctaAction === 'complete' ? handleComplete : null}
+                  disabled={busy}
+                />
+              );
+            })()}
+
+            <MessageThread requestId={activeReq.id} currentUser={user} onToast={onToast} />
+
+            {/* Confirm Completion / Test Payment Release */}
             {activeReq.stage === 'issued' && (
               <div className="glass-card row-between" style={{ borderColor: 'rgba(13, 148, 136, 0.45)' }}>
                 <div>
                   <div style={{ fontWeight: 600 }}>Certificate Issued</div>
-                  <div className="text-xs text-secondary">Verify your certificate PDF and confirm receipt to release simulated escrow to the agent.</div>
+                  <div className="text-xs text-secondary">Confirm receipt to complete this request ({t('testMoneyLabel')}).</div>
                 </div>
                 <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={handleComplete}>
-                  <CheckCircle2 size={14} /> Confirm & Release Escrow
+                  <CheckCircle2 size={14} /> Confirm & Complete
                 </button>
               </div>
             )}

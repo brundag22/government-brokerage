@@ -11,6 +11,9 @@ import { SkeletonTable } from '../components/Skeleton.jsx';
 import { Modal } from '../components/Modal.jsx';
 import { DocWorkbench } from '../components/DocWorkbench.jsx';
 import { Pagination } from '../components/Pagination.jsx';
+import { NextActionBanner } from '../components/NextActionBanner.jsx';
+import { MessageThread } from '../components/MessageThread.jsx';
+import { getNextAction } from '../lib/nextAction.js';
 
 const KANBAN_STAGES = ['assigned', 'doc_review', 'action_required', 'govt_processing', 'issued'];
 
@@ -524,12 +527,26 @@ export function AgentPortal({ user, onUserRefresh, onToast }) {
 
             <StageTracker stage={activeReq.stage} />
 
+            {(() => {
+              const next = getNextAction(activeReq, 'agent');
+              return (
+                <NextActionBanner
+                  statusLabel={next.statusLabel}
+                  whoActsNext={next.whoActsNext}
+                  hint={next.hint}
+                  tone={next.tone}
+                />
+              );
+            })()}
+
             <DocWorkbench
               documents={activeReq.documents || []}
               canReview={activeReq.stage !== 'completed'}
               onReview={handleDocReview}
               busy={busy}
             />
+
+            <MessageThread requestId={activeReq.id} currentUser={user} onToast={onToast} />
 
             {/* Govt Ack & Certificate Issuance */}
             <div className="form-grid">

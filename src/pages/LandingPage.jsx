@@ -4,8 +4,10 @@ import { apiRequest } from '../lib/api.js';
 import { formatDate, formatINR } from '../lib/format.js';
 import { StageBadge, EscrowBadge } from '../components/StatusBadge.jsx';
 import { StageTracker } from '../components/StageTracker.jsx';
+import { useI18n } from '../lib/i18n.jsx';
 
-export function LandingPage({ demoMode = false, onNavigate, onDemoLogin, verifyOnly = false }) {
+export function LandingPage({ demoMode = false, onNavigate, onOpenService, onDemoLogin, verifyOnly = false }) {
+  const { t } = useI18n();
   const [stats, setStats] = useState(null);
   const [services, setServices] = useState([]);
   const [refInput, setRefInput] = useState(demoMode ? 'GB-KA-2026-0001' : '');
@@ -174,13 +176,15 @@ export function LandingPage({ demoMode = false, onNavigate, onDemoLogin, verifyO
               <div key={svc.id} className="glass-card glass-card-interactive stack-sm">
                 <div className="row-between">
                   <span className="badge badge-neutral mono">{svc.code}</span>
-                  <span className="badge badge-blue mono">{svc.sla_days}d SLA</span>
+                  <span className={`badge ${svc.is_verified_data ? 'badge-ok' : 'badge-warn'}`}>
+                    {svc.is_verified_data ? t('verifiedBadge') : t('sampleBadge')}
+                  </span>
                 </div>
                 <h3 style={{ fontSize: 15, marginTop: 4 }}>{svc.name}</h3>
-                <p className="text-xs text-muted">{svc.department}</p>
+                <p className="text-xs text-muted">{svc.department} · {svc.sla_days}d est.</p>
                 <div className="divider" />
                 <div className="fee-row text-xs">
-                  <span className="text-secondary">Statutory Govt Fee</span>
+                  <span className="text-secondary">Sample Govt Fee</span>
                   <span className="mono">{formatINR(svc.govt_fee_inr)}</span>
                 </div>
                 <div className="fee-row text-xs">
@@ -188,9 +192,14 @@ export function LandingPage({ demoMode = false, onNavigate, onDemoLogin, verifyO
                   <span className="mono">{formatINR(svc.max_agent_fee_inr)}</span>
                 </div>
                 <div className="fee-row" style={{ fontWeight: 600 }}>
-                  <span>Total Cap</span>
+                  <span>Total Cap ({t('testMoneyLabel')})</span>
                   <span className="mono" style={{ color: 'var(--accent-teal-hover)' }}>{formatINR(svc.max_total_fee_inr)}</span>
                 </div>
+                {onOpenService && (
+                  <button type="button" className="btn btn-secondary btn-sm" style={{ marginTop: 8 }} onClick={() => onOpenService(svc)}>
+                    View Service <ArrowRight size={13} />
+                  </button>
+                )}
               </div>
             ))}
           </div>

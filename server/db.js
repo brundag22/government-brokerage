@@ -255,6 +255,39 @@ export function initDatabase() {
       FOREIGN KEY (request_id) REFERENCES requests(id) ON DELETE CASCADE
     );
 
+    -- 13. auth_tokens (Phase 3 email verification & password reset, hashed single-use)
+    CREATE TABLE IF NOT EXISTS auth_tokens (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      purpose TEXT NOT NULL CHECK (purpose IN ('email_verify', 'password_reset')),
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    -- 14. request_messages (Phase 3 citizen <-> agent/admin messaging)
+    CREATE TABLE IF NOT EXISTS request_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      request_id INTEGER NOT NULL,
+      sender_id INTEGER NOT NULL,
+      sender_role TEXT NOT NULL,
+      body TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (request_id) REFERENCES requests(id) ON DELETE CASCADE,
+      FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE RESTRICT
+    );
+
+    -- 15. payment_webhook_events (Phase 4 idempotent Razorpay webhook log)
+    CREATE TABLE IF NOT EXISTS payment_webhook_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id TEXT NOT NULL UNIQUE,
+      event_type TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      processed_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     -- Indexes for performance
     CREATE INDEX IF NOT EXISTS idx_requests_citizen ON requests(citizen_id);
     CREATE INDEX IF NOT EXISTS idx_requests_agent ON requests(agent_id);
@@ -266,19 +299,38 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, is_read, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens(user_id, purpose);
+    CREATE INDEX IF NOT EXISTS idx_request_messages_req ON request_messages(request_id, id ASC);
   `);
 
   runMigrations();
 }
 
-function runMigrations() {
-  // 1. Ensure service_checklist_items has is_active
-  const chkCols = db.prepare('PRAGMA table_info(service_checklist_items)').all().map((c) => c.name);
-  if (!chkCols.includes('is_active')) {
-    db.exec('ALTER TABLE service_checklist_items ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1;');
+function ensureColumn(tableName, colName, definitionSql) {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all().map((c) => c.name);
+  if (!cols.includes(colName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${definitionSql};`);
   }
+}
 
-  // 2. Ensure escrow_transactions has refund_amount_inr and partially_refunded CHECK constraint
+function runMigrations() {
+  // 1. Phase 1 column: service_checklist_items.is_active
+  ensureColumn('service_checklist_items', 'is_active', 'INTEGER NOT NULL DEFAULT 1');
+
+  // 2. Phase 3 columns: users email verification
+  ensureColumn('users', 'email_verified', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('users', 'email_verified_at', 'TEXT');
+
+  // 3. Phase 3 columns: services detail metadata & per-service form schema (default unverified/sample)
+  ensureColumn('services', 'eligibility_text', "TEXT DEFAULT ''");
+  ensureColumn('services', 'timeline_note', "TEXT DEFAULT ''");
+  ensureColumn('services', 'form_schema_json', "TEXT DEFAULT '[]'");
+  ensureColumn('services', 'is_verified_data', 'INTEGER NOT NULL DEFAULT 0');
+
+  // 4. Phase 3 column: requests per-service form data
+  ensureColumn('requests', 'form_data_json', "TEXT DEFAULT '{}'");
+
+  // 5. Phase 1 escrow table rebuild if missing partially_refunded / refund_amount_inr
   const escRow = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'escrow_transactions'").get();
   const escSql = escRow?.sql || '';
   if (!escSql.includes('partially_refunded') || !escSql.includes('refund_amount_inr')) {
@@ -328,6 +380,12 @@ function runMigrations() {
       db.exec('PRAGMA foreign_keys = ON;');
     }
   }
+
+  // 6. Phase 4 columns: Razorpay test-mode payment tracking on escrow_transactions
+  ensureColumn('escrow_transactions', 'razorpay_order_id', "TEXT DEFAULT ''");
+  ensureColumn('escrow_transactions', 'razorpay_payment_id', "TEXT DEFAULT ''");
+  ensureColumn('escrow_transactions', 'razorpay_signature', "TEXT DEFAULT ''");
+  ensureColumn('escrow_transactions', 'payment_mode', "TEXT DEFAULT 'razorpay_test'");
 }
 
 export function withTransaction(fn) {

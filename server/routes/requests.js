@@ -88,8 +88,29 @@ function hydrateRequest(row) {
     .prepare('SELECT * FROM service_checklist_items WHERE service_id = ? AND is_active = 1 ORDER BY sort_order ASC, id ASC')
     .all(row.service_id);
 
+  let formData = {};
+  try {
+    formData = JSON.parse(row.form_data_json || '{}') || {};
+  } catch {
+    formData = {};
+  }
+  let formSchema = [];
+  try {
+    const parsed = JSON.parse(row.service_form_schema_json || '[]');
+    formSchema = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    formSchema = [];
+  }
+
+  const messageCount = Number(
+    db.prepare('SELECT COUNT(*) AS count FROM request_messages WHERE request_id = ?').get(row.id)?.count || 0
+  );
+
   return {
     ...row,
+    form_data: formData,
+    form_schema: formSchema,
+    message_count: messageCount,
     documents,
     escrow_transactions: escrow,
     escrow_status: escrow[0]?.status || 'initiated',
@@ -110,6 +131,8 @@ function getRequestFullRow(id) {
         s.department,
         s.sla_days,
         s.max_agent_fee_inr,
+        s.form_schema_json AS service_form_schema_json,
+        s.is_verified_data AS service_is_verified_data,
         c.name AS citizen_name,
         c.email AS citizen_email,
         a.name AS agent_name,
@@ -234,6 +257,36 @@ router.post('/', authenticate, requireRole('citizen'), (req, res) => {
     return res.status(404).json({ error: 'Selected service is not available.' });
   }
 
+  // Validate per-service dynamic form fields server-side
+  let schema = [];
+  try {
+    const parsed = JSON.parse(service.form_schema_json || '[]');
+    schema = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    schema = [];
+  }
+  const rawFormData = req.body?.form_data && typeof req.body.form_data === 'object' ? req.body.form_data : {};
+  const cleanFormData = {};
+  for (const field of schema) {
+    const val = rawFormData[field.name];
+    const hasVal = val !== undefined && val !== null && String(val).trim() !== '';
+    if (field.required && !hasVal && req.body?.validate_form !== false) {
+      return res.status(400).json({ error: `${field.label} is required.` });
+    }
+    if (hasVal) {
+      if (field.type === 'number') {
+        const num = Number(val);
+        if (!Number.isFinite(num)) return res.status(400).json({ error: `${field.label} must be a valid number.` });
+        if (field.min !== undefined && num < field.min) return res.status(400).json({ error: `${field.label} must be at least ${field.min}.` });
+        cleanFormData[field.name] = num;
+      } else if (field.type === 'select' && Array.isArray(field.options) && !field.options.includes(String(val))) {
+        return res.status(400).json({ error: `Invalid option for ${field.label}.` });
+      } else {
+        cleanFormData[field.name] = String(val).trim().slice(0, 300);
+      }
+    }
+  }
+
   // Server-calculated fee breakdown — NEVER trust client totals
   const govtFee = Number(service.govt_fee_inr);
   const requestedAgentFee = req.body?.agent_fee_inr !== undefined ? Number(req.body.agent_fee_inr) : Number(service.max_agent_fee_inr);
@@ -242,17 +295,21 @@ router.post('/', authenticate, requireRole('citizen'), (req, res) => {
     : Number(service.max_agent_fee_inr);
   const totalFee = govtFee + agentFee;
   const slaDue = new Date(Date.now() + service.sla_days * 24 * 60 * 60 * 1000).toISOString();
+  const initialEscrowStatus = req.body?.defer_payment ? 'initiated' : 'held';
+  const initialEscrowNote = req.body?.defer_payment
+    ? 'Test Money (not real escrow): awaiting Razorpay test-mode payment verification.'
+    : 'Test Money (not real escrow): recorded on submission.';
 
   const requestId = withTransaction(() => {
     const refId = generateRefId();
     const info = db.prepare(`
       INSERT INTO requests (
         ref_id, citizen_id, service_id, stage, applicant_name, applicant_phone,
-        district, taluk, purpose, notes, govt_fee_inr, agent_fee_inr, total_fee_inr, sla_due_at
-      ) VALUES (?, ?, ?, 'submitted', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        district, taluk, purpose, notes, form_data_json, govt_fee_inr, agent_fee_inr, total_fee_inr, sla_due_at
+      ) VALUES (?, ?, ?, 'submitted', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       refId, req.user.id, service.id, applicantName, applicantPhone,
-      district, taluk, purpose, notes, govtFee, agentFee, totalFee, slaDue
+      district, taluk, purpose, notes, JSON.stringify(cleanFormData), govtFee, agentFee, totalFee, slaDue
     );
 
     const newReqId = info.lastInsertRowid;
@@ -260,16 +317,17 @@ router.post('/', authenticate, requireRole('citizen'), (req, res) => {
 
     db.prepare(`
       INSERT INTO escrow_transactions (
-        request_id, payer_id, amount_inr, govt_fee_inr, agent_fee_inr, refund_amount_inr, status, reference_code, notes
-      ) VALUES (?, ?, ?, ?, ?, 0, 'held', ?, ?)
+        request_id, payer_id, amount_inr, govt_fee_inr, agent_fee_inr, refund_amount_inr, status, reference_code, payment_mode, notes
+      ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 'razorpay_test', ?)
     `).run(
       newReqId,
       req.user.id,
       totalFee,
       govtFee,
       agentFee,
+      initialEscrowStatus,
       escRef,
-      'Simulated escrow initiated and held pending certificate issuance.'
+      initialEscrowNote
     );
 
     writeAudit({
@@ -277,7 +335,7 @@ router.post('/', authenticate, requireRole('citizen'), (req, res) => {
       action: 'REQUEST_SUBMITTED',
       entityType: 'request',
       entityId: refId,
-      details: { service_code: service.code, govt_fee_inr: govtFee, agent_fee_inr: agentFee, total_fee_inr: totalFee, escrow_ref: escRef },
+      details: { service_code: service.code, govt_fee_inr: govtFee, agent_fee_inr: agentFee, total_fee_inr: totalFee, escrow_ref: escRef, escrow_status: initialEscrowStatus },
       req,
       strict: true,
     });
@@ -287,7 +345,9 @@ router.post('/', authenticate, requireRole('citizen'), (req, res) => {
       requestId: newReqId,
       type: 'stage_change',
       title: `Request ${refId} submitted`,
-      message: `${service.name} created with ₹${totalFee} held in simulated escrow.`,
+      message: initialEscrowStatus === 'initiated'
+        ? `${service.name} created. Complete the ₹${totalFee} test payment to continue.`
+        : `${service.name} created with ₹${totalFee} recorded (Test Money, not real escrow).`,
     });
 
     return newReqId;
@@ -999,6 +1059,102 @@ router.post('/:id/dispute', authenticate, requireRole('citizen'), (req, res) => 
     });
 
     res.status(201).json({ request: hydrateRequest(getRequestFullRow(req.params.id)) });
+  } catch (err) {
+    return handleHttpError(res, err);
+  }
+});
+
+// Request messaging (strict RBAC: owning citizen, assigned agent, or admin)
+router.get('/:id/messages', authenticate, (req, res) => {
+  const request = db.prepare('SELECT id, citizen_id, agent_id FROM requests WHERE id = ?').get(req.params.id);
+  if (!request) return res.status(404).json({ error: 'Request not found' });
+
+  const allowed =
+    req.user.role === 'admin' ||
+    (req.user.role === 'citizen' && request.citizen_id === req.user.id) ||
+    (req.user.role === 'agent' && request.agent_id === req.user.id);
+  if (!allowed) return res.status(403).json({ error: 'Forbidden: cannot view messages for this request.' });
+
+  const messages = db
+    .prepare(`
+      SELECT m.*, u.name AS sender_name
+      FROM request_messages m
+      JOIN users u ON u.id = m.sender_id
+      WHERE m.request_id = ?
+      ORDER BY m.id ASC
+    `)
+    .all(request.id);
+
+  res.json({ messages });
+});
+
+router.post('/:id/messages', authenticate, (req, res) => {
+  const body = String(req.body?.body || '').trim();
+  if (body.length < 1 || body.length > 2000) {
+    return res.status(400).json({ error: 'Message must be between 1 and 2000 characters.' });
+  }
+
+  try {
+    const message = withTransaction(() => {
+      const request = db.prepare('SELECT id, ref_id, citizen_id, agent_id FROM requests WHERE id = ?').get(req.params.id);
+      if (!request) {
+        const e = new Error('Request not found');
+        e.status = 404;
+        throw e;
+      }
+      const allowed =
+        req.user.role === 'admin' ||
+        (req.user.role === 'citizen' && request.citizen_id === req.user.id) ||
+        (req.user.role === 'agent' && request.agent_id === req.user.id);
+      if (!allowed) {
+        const e = new Error('Forbidden: cannot send messages on this request.');
+        e.status = 403;
+        throw e;
+      }
+
+      const info = db.prepare(`
+        INSERT INTO request_messages (request_id, sender_id, sender_role, body)
+        VALUES (?, ?, ?, ?)
+      `).run(request.id, req.user.id, req.user.role, body);
+
+      // Notify the other party
+      if (req.user.role === 'citizen' && request.agent_id) {
+        createNotification({
+          userId: request.agent_id,
+          requestId: request.id,
+          type: 'message',
+          title: `New message on ${request.ref_id}`,
+          message: body.slice(0, 120),
+        });
+      } else if (req.user.role !== 'citizen') {
+        createNotification({
+          userId: request.citizen_id,
+          requestId: request.id,
+          type: 'message',
+          title: `New message on ${request.ref_id}`,
+          message: body.slice(0, 120),
+        });
+      }
+
+      writeAudit({
+        actor: req.user,
+        action: 'REQUEST_MESSAGE_SENT',
+        entityType: 'request',
+        entityId: request.ref_id,
+        details: { message_id: info.lastInsertRowid },
+        req,
+        strict: true,
+      });
+
+      return db.prepare(`
+        SELECT m.*, u.name AS sender_name
+        FROM request_messages m
+        JOIN users u ON u.id = m.sender_id
+        WHERE m.id = ?
+      `).get(info.lastInsertRowid);
+    });
+
+    res.status(201).json({ message });
   } catch (err) {
     return handleHttpError(res, err);
   }

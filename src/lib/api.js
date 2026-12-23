@@ -1,52 +1,90 @@
 import { demoRequest, resetDemoDb } from './demoApi.js';
 import { generateQrSvg } from './qr.js';
 
-let _runtimeDemoMode = false;
-let _probed = false;
+// Explicit opt-in DEMO flag injected by Vite (false by default in production live builds).
+// Can also be read from process.env during Node tests.
+function readInitialDemoFlag() {
+  if (typeof __DEMO_FLAG__ !== 'undefined') {
+    return Boolean(__DEMO_FLAG__);
+  }
+  return false;
+}
 
-/** Convert any "/api/..." path into relative "./api/..." so hosting under subpaths (e.g. GitHub Pages) works cleanly. */
+const DEMO_FLAG_ENABLED = readInitialDemoFlag();
+let _demoOverrideForTests = null;
+
+/** Internal helper for deterministic tests; never used by app UI. */
+export function __setDemoModeForTests(flag) {
+  _demoOverrideForTests = flag === null ? null : Boolean(flag);
+}
+
+/** True ONLY when built/started with the explicit DEMO flag (never via silent fallback). */
+export function isDemoMode() {
+  if (_demoOverrideForTests !== null) return _demoOverrideForTests;
+  return DEMO_FLAG_ENABLED;
+}
+
+/** Convert any "/api/..." path into relative "./api/..." so subpath hosting works cleanly. */
 function toRelativeApiUrl(apiPath) {
   if (apiPath.startsWith('./')) return apiPath;
   if (apiPath.startsWith('/')) return `.${apiPath}`;
   return `./${apiPath}`;
 }
 
-export function isDemoMode() {
-  return _runtimeDemoMode;
-}
-
 /**
  * Probe `./api/health` on app load.
- * If a live GovBridge backend responds with HTTP 200 JSON `{ ok: true }`, run in live mode.
- * Otherwise (GitHub Pages, Wasmer Edge static host, etc.), fall back cleanly to the localStorage demo emulator.
+ * - If the explicit DEMO flag is ON, returns `{ ok: true, mode: 'demo' }` without calling the server.
+ * - Otherwise (production live mode), checks `./api/health` and returns `{ ok: false, mode: 'live', error }`
+ *   on any network error, timeout, or non-JSON / non-ok response. NEVER silently falls back to demo mode.
  */
-export async function probeBackendHealth({ timeoutMs = 2500 } = {}) {
-  if (_probed) return !_runtimeDemoMode;
-  _probed = true;
+export async function probeBackendHealth({ timeoutMs = 4000, fetchImpl = globalThis.fetch } = {}) {
+  if (isDemoMode()) {
+    return { ok: true, mode: 'demo', error: null };
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const res = await fetch('./api/health', {
+    const res = await fetchImpl('./api/health', {
       method: 'GET',
       cache: 'no-store',
       headers: { Accept: 'application/json' },
       signal: controller.signal,
     });
-    const ct = res.headers.get('content-type') || '';
-    if (res.ok && ct.includes('application/json')) {
-      const data = await res.json();
-      if (data && data.ok === true) {
-        _runtimeDemoMode = false;
-        return true;
-      }
+    const ct = res.headers?.get?.('content-type') || '';
+    if (!res.ok) {
+      return {
+        ok: false,
+        mode: 'live',
+        error: `The GovBridge server returned HTTP ${res.status}. Please try again shortly.`,
+      };
     }
-    _runtimeDemoMode = true;
-    return false;
-  } catch {
-    _runtimeDemoMode = true;
-    return false;
+    if (!ct.includes('application/json')) {
+      return {
+        ok: false,
+        mode: 'live',
+        error: 'The GovBridge API is not responding with JSON at ./api/health. Ensure the Node server is running.',
+      };
+    }
+    const data = await res.json();
+    if (data && data.ok === true) {
+      return { ok: true, mode: 'live', error: null };
+    }
+    return {
+      ok: false,
+      mode: 'live',
+      error: 'The GovBridge server reported an unhealthy status.',
+    };
+  } catch (err) {
+    const isTimeout = err?.name === 'AbortError';
+    return {
+      ok: false,
+      mode: 'live',
+      error: isTimeout
+        ? 'Timed out while connecting to the GovBridge server. Please check that the server is running and retry.'
+        : 'Cannot reach the GovBridge server. Please check your connection or make sure the backend is running.',
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -72,13 +110,16 @@ export function setToken(token) {
 }
 
 export function resetDemoData() {
+  if (!isDemoMode()) {
+    throw new Error('Demo reset is disabled in live mode.');
+  }
   return resetDemoDb();
 }
 
 export async function apiRequest(path, { method = 'GET', body = null, isFormData = false } = {}) {
   const token = getToken();
 
-  if (_runtimeDemoMode) {
+  if (isDemoMode()) {
     return demoRequest(method, path, { body, token, isFormData });
   }
 
@@ -88,11 +129,19 @@ export async function apiRequest(path, { method = 'GET', body = null, isFormData
     headers['Content-Type'] = 'application/json';
   }
 
-  const res = await fetch(toRelativeApiUrl(path), {
-    method,
-    headers,
-    body: isFormData ? body : body !== null ? JSON.stringify(body) : undefined,
-  });
+  let res;
+  try {
+    res = await fetch(toRelativeApiUrl(path), {
+      method,
+      headers,
+      body: isFormData ? body : body !== null ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    const err = new Error('Cannot reach the GovBridge server. Please check that the server is running and try again.');
+    err.status = 0;
+    err.isNetworkError = true;
+    throw err;
+  }
 
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
@@ -115,7 +164,7 @@ export async function apiRequest(path, { method = 'GET', body = null, isFormData
 }
 
 export async function fetchQrSvg(refId) {
-  if (_runtimeDemoMode) {
+  if (isDemoMode()) {
     return generateQrSvg(`GOVBRIDGE:${refId}`, 156);
   }
   try {
@@ -128,7 +177,7 @@ export async function fetchQrSvg(refId) {
 }
 
 export async function fetchDocumentPreviewUrl(doc) {
-  if (_runtimeDemoMode) {
+  if (isDemoMode()) {
     if (doc.data_url) return doc.data_url;
     const res = await apiRequest(`/api/documents/${doc.id}/file`);
     return res.dataUrl || '';
@@ -143,7 +192,7 @@ export async function fetchDocumentPreviewUrl(doc) {
 }
 
 export async function fetchCertificatePreviewUrl(request) {
-  if (_runtimeDemoMode) {
+  if (isDemoMode()) {
     if (request.certificate_data_url) return request.certificate_data_url;
     const res = await apiRequest(`/api/documents/certificate/${request.id}`);
     return res.dataUrl || '';
@@ -158,7 +207,7 @@ export async function fetchCertificatePreviewUrl(request) {
 }
 
 export async function downloadAdminExport() {
-  if (_runtimeDemoMode) {
+  if (isDemoMode()) {
     const res = await apiRequest('/api/admin/export/xlsx');
     const blob = new Blob([res.demoExportCsv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);

@@ -143,6 +143,7 @@ describe('GovBridge live server (Phase 1 & Phase 2)', () => {
         district: 'Bengaluru Urban',
         govt_fee_inr: 0,
         agent_fee_inr: 9999,
+        form_data: { annual_income_inr: 240000, family_members: 4 },
       },
     });
     assert.equal(reqARes.status, 201);
@@ -318,7 +319,13 @@ describe('GovBridge live server (Phase 1 & Phase 2)', () => {
     // 8. Request B: partial refund accounting + SLA overdue alert + search/pagination
     const reqBRes = await api('POST', '/api/requests', {
       token: c2.token,
-      body: { service_id: inc.id, applicant_name: 'Citizen Two', applicant_phone: '+919880011224', district: 'Mysuru' },
+      body: {
+        service_id: inc.id,
+        applicant_name: 'Citizen Two',
+        applicant_phone: '+919880011224',
+        district: 'Mysuru',
+        form_data: { annual_income_inr: 180000, family_members: 3 },
+      },
     });
     const reqB = reqBRes.data.request;
     await api('POST', `/api/requests/${reqB.id}/claim`, { token: ag.token });

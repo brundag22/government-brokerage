@@ -10,6 +10,7 @@ import { StageBadge, EscrowBadge, KycBadge, SlaBadge } from '../components/Statu
 import { SkeletonTable } from '../components/Skeleton.jsx';
 import { Modal } from '../components/Modal.jsx';
 import { Pagination } from '../components/Pagination.jsx';
+import { NextActionBanner } from '../components/NextActionBanner.jsx';
 
 export function AdminPortal({ theme, demoMode = false, onToast }) {
   const [tab, setTab] = useState('analytics');
@@ -377,6 +378,25 @@ export function AdminPortal({ theme, demoMode = false, onToast }) {
         </div>
       </div>
 
+      {(kpis.open_disputes > 0 || kpis.pending_kyc > 0) && (
+        <NextActionBanner
+          statusLabel={
+            kpis.open_disputes > 0
+              ? `${kpis.open_disputes} open dispute(s) need review`
+              : `${kpis.pending_kyc} agent KYC check(s) pending`
+          }
+          whoActsNext="You (Admin)"
+          hint={
+            kpis.open_disputes > 0
+              ? 'Open disputes pause request completion until resolved.'
+              : 'Review agent details before granting marketplace access.'
+          }
+          ctaLabel={kpis.open_disputes > 0 ? 'Open Disputes' : 'Review KYC'}
+          onAction={() => setTab(kpis.open_disputes > 0 ? 'desk' : 'kyc')}
+          tone={kpis.open_disputes > 0 ? 'danger' : 'warn'}
+        />
+      )}
+
       {/* KPIs */}
       <div className="kpi-grid">
         <div className="glass-card kpi-card">
@@ -385,9 +405,9 @@ export function AdminPortal({ theme, demoMode = false, onToast }) {
           <div className="kpi-sub">{kpis.active_requests ?? 0} active</div>
         </div>
         <div className="glass-card kpi-card">
-          <div className="kpi-label">Simulated Escrow Volume</div>
+          <div className="kpi-label">Test Money Volume</div>
           <div className="kpi-value mono">{formatINR(kpis.escrow_volume_inr)}</div>
-          <div className="kpi-sub">Released: {formatINR(kpis.released_fees_inr)}</div>
+          <div className="kpi-sub">Not real escrow · Released: {formatINR(kpis.released_fees_inr)}</div>
         </div>
         <div className="glass-card kpi-card">
           <div className="kpi-label">Pending KYC Reviews</div>

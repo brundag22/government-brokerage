@@ -108,3 +108,27 @@ Demo accounts (password: `demo`):
 ## License
 
 MIT
+
+---
+
+## Step-by-Step Production Deployment (Single Node Service)
+
+1. **Create a Node 22+ web service** (Render using `render.yaml`, or Docker using `Dockerfile`, or any VPS).
+2. **Attach a persistent disk** (e.g., `/var/data`) so SQLite data and private uploads survive restarts and redeploys.
+3. **Set environment variables** (see `.env.example`):
+   - `NODE_ENV=production`
+   - `PORT=5000`
+   - `JWT_SECRET=<random string >= 32 chars>`
+   - `VITE_DEMO_MODE=false` *(Live Mode only — no silent fallback to demo data)*
+   - `DB_PATH=/var/data/govbridge.sqlite`
+   - `UPLOAD_DIR=/var/data/uploads`
+   - `BACKUP_DIR=/var/data/backups`
+   - `APP_URL=https://your-domain.example`
+   - Optional email relay: `MAIL_WEBHOOK_URL`, `MAIL_WEBHOOK_TOKEN`, `MAIL_FROM`
+   - Optional Razorpay **Test Mode**: `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`
+4. **Build & start**: `npm ci && npm run build` → `npm start`.
+5. **Health check**: `GET /api/health` returns `{ ok: true, db: "ok", uploads: "writable" }` (or `503` if storage fails).
+6. **First launch**: Open the app URL to complete **First-Admin Setup**.
+7. **Automated Backups**: Schedule `npm run backup` (e.g., daily cron). Uses `node:sqlite` online backup into `BACKUP_DIR` and keeps the newest 14 snapshots by default (`--keep N`).
+   - **Restore**: Stop the server, copy the chosen snapshot `.sqlite` file over `DB_PATH`, remove stale `-wal`/`-shm` files if present, and restart.
+8. **Static Demo Build (Optional)**: Only when intentionally hosting a browser-only demo preview (e.g., GitHub Pages), run `npm run build:demo` (`VITE_DEMO_MODE=true`).

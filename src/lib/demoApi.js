@@ -404,8 +404,81 @@ export async function demoRequest(method, url, { body = null, token = null, isFo
     return { services };
   }
 
+  const svcDetailMatch = path.match(/^\/catalog\/services\/(.+)$/);
+  if (svcDetailMatch && method === 'GET') {
+    const key = decodeURIComponent(svcDetailMatch[1]).trim();
+    const s = /^\d+$/.test(key)
+      ? db.services.find((x) => x.id === Number(key))
+      : db.services.find((x) => x.code.toUpperCase() === key.toUpperCase());
+    if (!s) throw err(404, 'Service not found');
+    const cat = db.service_categories.find((c) => c.id === s.category_id);
+    return {
+      service: {
+        ...s,
+        category_name: cat?.name || '',
+        category_slug: cat?.slug || '',
+        checklist: db.service_checklist_items
+          .filter((c) => c.service_id === s.id && c.is_active !== 0)
+          .sort((a, b) => a.sort_order - b.sort_order),
+        max_total_fee_inr: s.govt_fee_inr + s.max_agent_fee_inr,
+        form_schema: Array.isArray(s.form_schema) ? s.form_schema : [],
+        is_verified_data: Boolean(s.is_verified_data),
+      },
+    };
+  }
+
+  if (path === '/payments/config' && method === 'GET') {
+    return {
+      mode: 'test',
+      label: 'Test Money (not real escrow)',
+      enabled: true,
+      provider: 'demo_test_simulator',
+      key_id: '',
+    };
+  }
+
   // Protected routes below
   if (!user) throw err(401, 'Authentication required');
+
+  // Messages on a request (strict RBAC)
+  const msgMatch = path.match(/^\/requests\/(\d+)\/messages$/);
+  if (msgMatch && (method === 'GET' || method === 'POST')) {
+    if (!Array.isArray(db.request_messages)) db.request_messages = [];
+    const r = db.requests.find((x) => x.id === Number(msgMatch[1]));
+    if (!r) throw err(404, 'Request not found.');
+    const allowed =
+      user.role === 'admin' ||
+      (user.role === 'citizen' && r.citizen_id === user.id) ||
+      (user.role === 'agent' && r.agent_id === user.id);
+    if (!allowed) throw err(403, 'Forbidden: cannot access messages for this request.');
+
+    if (method === 'GET') {
+      const messages = db.request_messages
+        .filter((m) => m.request_id === r.id)
+        .map((m) => ({ ...m, sender_name: db.users.find((u) => u.id === m.sender_id)?.name || m.sender_role }));
+      return { messages };
+    }
+
+    const text = String(body?.body || '').trim();
+    if (text.length < 1 || text.length > 2000) throw err(400, 'Message must be between 1 and 2000 characters.');
+    const msg = {
+      id: nextId(db.request_messages),
+      request_id: r.id,
+      sender_id: user.id,
+      sender_role: user.role,
+      body: text,
+      created_at: new Date().toISOString(),
+    };
+    db.request_messages.push(msg);
+    if (user.role === 'citizen' && r.agent_id) {
+      notify(db, { userId: r.agent_id, requestId: r.id, type: 'message', title: `New message on ${r.ref_id}`, message: text.slice(0, 120) });
+    } else if (user.role !== 'citizen') {
+      notify(db, { userId: r.citizen_id, requestId: r.id, type: 'message', title: `New message on ${r.ref_id}`, message: text.slice(0, 120) });
+    }
+    audit(db, user, 'REQUEST_MESSAGE_SENT', 'request', r.ref_id, { message_id: msg.id });
+    saveDb(db);
+    return { message: { ...msg, sender_name: user.name } };
+  }
 
   // Notifications & SLA overdue alerts
   if (path === '/notifications' && method === 'GET') {

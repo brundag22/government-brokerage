@@ -101,8 +101,12 @@ export function insertCatalogPreset() {
   `);
   const getCatStmt = db.prepare('SELECT id FROM service_categories WHERE slug = ?');
   const svcStmt = db.prepare(`
-    INSERT OR IGNORE INTO services (category_id, code, name, department, description, govt_fee_inr, max_agent_fee_inr, sla_days)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT OR IGNORE INTO services (
+      category_id, code, name, department, description,
+      eligibility_text, timeline_note, form_schema_json, is_verified_data,
+      govt_fee_inr, max_agent_fee_inr, sla_days
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const getSvcStmt = db.prepare('SELECT id FROM services WHERE code = ?');
   const chkCountStmt = db.prepare('SELECT COUNT(*) AS count FROM service_checklist_items WHERE service_id = ?');
@@ -122,6 +126,10 @@ export function insertCatalogPreset() {
         svc.name,
         svc.department,
         svc.description,
+        svc.eligibility_text || '',
+        svc.timeline_note || '',
+        JSON.stringify(svc.form_schema || []),
+        svc.is_verified_data ? 1 : 0,
         svc.govt_fee_inr,
         svc.max_agent_fee_inr,
         svc.sla_days
