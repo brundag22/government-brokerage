@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="GovBridge">
+  <rect width="64" height="64" rx="14" fill="#14364d"/>
+  <path d="M11 43h42M15 37c4-12 11-18 17-18s13 6 17 18M20 37v6m12-18v18m12-6v6" fill="none" stroke="#7dd3c7" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

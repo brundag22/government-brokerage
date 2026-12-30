@@ -55,14 +55,18 @@ router.post('/register', registerLimiter, async (req, res) => {
   const phone = String(req.body?.phone || '').trim();
   const district = String(req.body?.district || 'Bengaluru Urban').trim();
 
+  if (req.body?.privacy_consent !== true) {
+    return res.status(400).json({ error: 'Please review the privacy notice and consent before creating an account.' });
+  }
+
   if (name.length < 2) {
     return res.status(400).json({ error: 'Name must be at least 2 characters.' });
   }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ error: 'Please provide a valid email address.' });
   }
-  if (password.length < 6) {
-    return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+  if (password.length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters.' });
   }
 
   const passwordHash = bcrypt.hashSync(password, 10);
@@ -78,14 +82,14 @@ router.post('/register', registerLimiter, async (req, res) => {
       }
 
       const info = db.prepare(`
-        INSERT INTO users (name, email, password_hash, role, phone, district, email_verified)
-        VALUES (?, ?, ?, ?, ?, ?, 0)
+        INSERT INTO users (name, email, password_hash, role, phone, district, email_verified, email_verification_required, privacy_consent_at, privacy_notice_version)
+        VALUES (?, ?, ?, ?, ?, ?, 0, 1, datetime('now'), 'draft-1')
       `).run(name, email, passwordHash, role, phone, district);
 
       const userId = info.lastInsertRowid;
 
       if (role === 'agent') {
-        const licenseId = String(req.body?.license_id || `KA-FAC-${String(userId).padStart(4, '0')}`).trim();
+        const licenseId = String(req.body?.license_id || '').trim();
         const serviceAreas = String(req.body?.service_areas || district).trim();
         const bio = String(req.body?.bio || '').trim();
         db.prepare(`
@@ -95,7 +99,7 @@ router.post('/register', registerLimiter, async (req, res) => {
       }
 
       const createdUser = db
-        .prepare('SELECT id, name, email, role, phone, district, is_active, email_verified, created_at FROM users WHERE id = ?')
+        .prepare('SELECT id, name, email, role, phone, district, is_active, email_verified, email_verification_required, created_at FROM users WHERE id = ?')
         .get(userId);
       if (role === 'agent') {
         createdUser.agent_profile = db
@@ -130,18 +134,22 @@ router.post('/register', registerLimiter, async (req, res) => {
   }
 
   const verifyUrl = `${getAppBaseUrl(req)}/#/verify-email?token=${encodeURIComponent(created.verifyToken)}`;
-  await sendMail({
+  const delivery = await sendMail({
     to: created.user.email,
     subject: 'Verify your GovBridge email address',
     text: `Hello ${created.user.name}, please verify your email using this link: ${verifyUrl}`,
     actionUrl: verifyUrl,
   });
 
-  const token = signToken(created.user);
+  const verificationMessage = delivery.delivered
+    ? 'Account created. Check your email and verify the address before signing in.'
+    : process.env.NODE_ENV !== 'production'
+      ? 'Account created. The development verification link is available in the local console and below.'
+      : 'Account created, but email delivery could not be confirmed. Contact the site operator for help completing verification.';
   res.status(201).json({
-    token,
     user: created.user,
-    verification_email_sent: true,
+    verification_email_sent: delivery.delivered,
+    message: verificationMessage,
     ...(process.env.NODE_ENV !== 'production' ? { dev_verify_token: created.verifyToken } : {}),
   });
 });
@@ -196,24 +204,27 @@ router.post('/verify-email', tokenLimiter, (req, res) => {
   }
 });
 
-router.post('/resend-verification', authenticate, tokenLimiter, async (req, res) => {
-  const row = db.prepare('SELECT id, name, email, email_verified FROM users WHERE id = ?').get(req.user.id);
-  if (row?.email_verified) {
-    return res.json({ ok: true, already_verified: true });
+router.post('/resend-verification', tokenLimiter, async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  if (!email) return res.status(400).json({ error: 'Email address is required.' });
+  const row = db.prepare('SELECT id, name, email, email_verified, email_verification_required FROM users WHERE email = ?').get(email);
+  let devToken;
+  if (row && row.email_verification_required && !row.email_verified) {
+    const { rawToken } = withTransaction(() => createAuthToken(row.id, 'email_verify', 24));
+    devToken = rawToken;
+    const verifyUrl = `${getAppBaseUrl(req)}/#/verify-email?token=${encodeURIComponent(rawToken)}`;
+    await sendMail({
+      to: row.email,
+      subject: 'Verify your GovBridge email address',
+      text: `Hello ${row.name}, verify your email here: ${verifyUrl}`,
+      actionUrl: verifyUrl,
+    });
   }
-
-  const { rawToken } = withTransaction(() => createAuthToken(row.id, 'email_verify', 24));
-  const verifyUrl = `${getAppBaseUrl(req)}/#/verify-email?token=${encodeURIComponent(rawToken)}`;
-  await sendMail({
-    to: row.email,
-    subject: 'Verify your GovBridge email address',
-    text: `Hello ${row.name}, verify your email here: ${verifyUrl}`,
-    actionUrl: verifyUrl,
-  });
 
   res.json({
     ok: true,
-    ...(process.env.NODE_ENV !== 'production' ? { dev_verify_token: rawToken } : {}),
+    message: 'If an account needs verification, a new link has been sent.',
+    ...(process.env.NODE_ENV !== 'production' && devToken ? { dev_verify_token: devToken } : {}),
   });
 });
 
@@ -255,7 +266,7 @@ router.post('/reset-password', tokenLimiter, (req, res) => {
   const newPassword = String(req.body?.password || '');
 
   if (!rawToken) return res.status(400).json({ error: 'Reset token is required.' });
-  if (newPassword.length < 6) return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+  if (newPassword.length < 8) return res.status(400).json({ error: 'New password must be at least 8 characters.' });
 
   const tokenHash = hashToken(rawToken);
   const passwordHash = bcrypt.hashSync(newPassword, 10);
@@ -315,6 +326,9 @@ router.post('/login', loginLimiter, (req, res) => {
   if (!row.is_active) {
     return res.status(403).json({ error: 'This account has been deactivated by an administrator.' });
   }
+  if (row.email_verification_required && !row.email_verified) {
+    return res.status(403).json({ error: 'Please verify your email address before signing in.' });
+  }
 
   const user = {
     id: row.id,
@@ -356,6 +370,25 @@ router.get('/me', authenticate, (req, res) => {
       email_verified_at: extra?.email_verified_at || null,
     },
   });
+});
+
+router.post('/data-deletion-request', authenticate, tokenLimiter, (req, res) => {
+  const existing = db.prepare("SELECT id, created_at FROM data_deletion_requests WHERE user_id = ? AND status IN ('pending', 'reviewing') ORDER BY id DESC LIMIT 1").get(req.user.id);
+  if (existing) return res.status(200).json({ ok: true, request_id: existing.id, already_pending: true });
+
+  const reason = String(req.body?.reason || '').trim().slice(0, 500);
+  const result = db.prepare(`
+    INSERT INTO data_deletion_requests (user_id, requester_name, requester_email, reason)
+    VALUES (?, ?, ?, ?)
+  `).run(req.user.id, req.user.name, req.user.email, reason);
+  writeAudit({
+    actor: req.user,
+    action: 'DATA_DELETION_REQUESTED',
+    entityType: 'user',
+    entityId: req.user.id,
+    req,
+  });
+  res.status(201).json({ ok: true, request_id: result.lastInsertRowid, status: 'pending', message: 'Your data-deletion request has been recorded for operator review.' });
 });
 
 export default router;

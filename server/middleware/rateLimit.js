@@ -3,7 +3,7 @@ export function createRateLimiter({
   windowMs = 15 * 60 * 1000,
   max = 20,
   message = 'Too many attempts. Please wait and try again.',
-  keyFn = (req) => req.headers['x-forwarded-for']?.toString().split(',')[0].trim() || req.socket?.remoteAddress || 'unknown',
+  keyFn = (req) => req.ip || req.socket?.remoteAddress || 'unknown',
 } = {}) {
   const hits = new Map();
 

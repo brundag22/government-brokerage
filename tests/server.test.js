@@ -12,6 +12,7 @@ const FAKE_PDF = Buffer.from('MZ\x90\x00not-a-real-pdf-at-all');
 
 const PORT = 5091;
 const BASE = `http://127.0.0.1:${PORT}`;
+const SETUP_TOKEN = 'test-first-admin-setup-token-32-characters-minimum';
 let tmpRoot;
 let dbPath;
 let uploadDir;
@@ -28,18 +29,30 @@ async function waitReady() {
   throw new Error('Server failed to start');
 }
 
-async function api(method, url, { token, body, formData } = {}) {
-  const headers = {};
+async function api(method, url, { token, body, formData, headers: extraHeaders = {} } = {}) {
+  const headers = { ...extraHeaders };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (!formData && body !== undefined) headers['Content-Type'] = 'application/json';
   const res = await fetch(`${BASE}${url}`, {
     method,
     headers,
-    body: formData ? formData : body !== undefined ? JSON.stringify(body) : undefined,
+    body: formData ? formData : body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined,
   });
   const ct = res.headers.get('content-type') || '';
   const data = ct.includes('application/json') ? await res.json() : await res.text();
   return { status: res.status, data, headers: res.headers };
+}
+
+async function registerAndLogin(body) {
+  const registered = await api('POST', '/api/auth/register', { body });
+  assert.equal(registered.status, 201);
+  assert.equal(registered.data.token, undefined, 'unverified accounts must not receive a session token');
+  assert.ok(registered.data.dev_verify_token);
+  const verified = await api('POST', '/api/auth/verify-email', { body: { token: registered.data.dev_verify_token } });
+  assert.equal(verified.status, 200);
+  const login = await api('POST', '/api/auth/login', { body: { email: body.email, password: body.password } });
+  assert.equal(login.status, 200);
+  return { ...registered.data, ...login.data };
 }
 
 function pdfBlob(buf = VALID_PDF, type = 'application/pdf') {
@@ -55,11 +68,15 @@ describe('GovBridge live server (Phase 1 & Phase 2)', () => {
     child = spawn('node', ['server/index.js'], {
       env: {
         ...process.env,
+        NODE_ENV: 'test',
         PORT: String(PORT),
         DB_PATH: dbPath,
         UPLOAD_DIR: uploadDir,
         JWT_SECRET: 'test-only-random-secret-key-at-least-32-chars-long',
-        LOGIN_RATE_LIMIT_MAX: '5',
+        SETUP_TOKEN,
+        APP_URL: 'https://govbridge.test',
+        TRUST_PROXY: 'false',
+        LOGIN_RATE_LIMIT_MAX: '100',
         REGISTER_RATE_LIMIT_MAX: '10',
         AUTH_RATE_LIMIT_WINDOW_MS: '60000',
       },
@@ -93,35 +110,135 @@ describe('GovBridge live server (Phase 1 & Phase 2)', () => {
     }
   });
 
+  test('production refuses to start without SETUP_TOKEN', () => {
+    const prodTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-prod-setup-'));
+    try {
+      const res = spawnSync('node', ['server/index.js'], {
+        env: {
+          PATH: process.env.PATH,
+          NODE_ENV: 'production',
+          PORT: '5099',
+          DB_PATH: path.join(prodTmp, 'db.sqlite'),
+          UPLOAD_DIR: path.join(prodTmp, 'up'),
+          JWT_SECRET: 'test-only-random-secret-key-at-least-32-chars-long',
+          APP_URL: 'https://govbridge.example',
+        },
+        encoding: 'utf8',
+      });
+      assert.notEqual(res.status, 0);
+      assert.match(res.stderr + res.stdout, /SETUP_TOKEN/);
+      const placeholder = spawnSync('node', ['server/index.js'], {
+        env: {
+          PATH: process.env.PATH,
+          NODE_ENV: 'production',
+          PORT: '5099',
+          DB_PATH: path.join(prodTmp, 'db.sqlite'),
+          UPLOAD_DIR: path.join(prodTmp, 'up'),
+          JWT_SECRET: 'test-only-random-secret-key-at-least-32-chars-long',
+          APP_URL: 'https://govbridge.example',
+          SETUP_TOKEN: 'replace-with-a-separate-random-setup-token-of-at-least-32-characters',
+        },
+        encoding: 'utf8',
+      });
+      assert.notEqual(placeholder.status, 0);
+      assert.match(placeholder.stderr + placeholder.stdout, /SETUP_TOKEN/);
+    } finally {
+      fs.rmSync(prodTmp, { recursive: true, force: true });
+    }
+  });
+
+  test('production rejects missing or non-HTTPS APP_URL', () => {
+    const prodTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-prod-url-'));
+    const baseEnv = {
+      PATH: process.env.PATH,
+      NODE_ENV: 'production',
+      PORT: '5099',
+      DB_PATH: path.join(prodTmp, 'db.sqlite'),
+      UPLOAD_DIR: path.join(prodTmp, 'up'),
+      JWT_SECRET: 'test-only-random-secret-key-at-least-32-chars-long',
+      SETUP_TOKEN,
+    };
+    try {
+      const missing = spawnSync('node', ['server/index.js'], { env: baseEnv, encoding: 'utf8' });
+      assert.notEqual(missing.status, 0);
+      assert.match(missing.stderr + missing.stdout, /APP_URL/);
+      const insecure = spawnSync('node', ['server/index.js'], { env: { ...baseEnv, APP_URL: 'http://govbridge.example' }, encoding: 'utf8' });
+      assert.notEqual(insecure.status, 0);
+      assert.match(insecure.stderr + insecure.stdout, /APP_URL/);
+      const pathUrl = spawnSync('node', ['server/index.js'], { env: { ...baseEnv, APP_URL: 'https://govbridge.example/app' }, encoding: 'utf8' });
+      assert.notEqual(pathUrl.status, 0);
+      assert.match(pathUrl.stderr + pathUrl.stdout, /APP_URL/);
+    } finally {
+      fs.rmSync(prodTmp, { recursive: true, force: true });
+    }
+  });
+
   test('README documents port 5000 consistently', () => {
     const readme = fs.readFileSync(path.resolve('README.md'), 'utf8');
     assert.ok(readme.includes('http://localhost:5000'));
     assert.ok(!readme.includes('localhost:3001'));
   });
 
+  test('first-admin setup requires SETUP_TOKEN and explicit privacy consent', async () => {
+    const missing = await api('POST', '/api/setup/admin', { body: { name: 'Blocked Admin', email: 'blocked@test.local', password: 'password123', privacy_consent: true } });
+    assert.equal(missing.status, 401);
+    const missingConsent = await api('POST', '/api/setup/admin', {
+      headers: { 'X-Setup-Token': SETUP_TOKEN },
+      body: { name: 'Blocked Admin', email: 'blocked@test.local', password: 'password123' },
+    });
+    assert.equal(missingConsent.status, 400);
+  });
+
+  test('security headers, APP_URL-only CORS and generic parser errors', async () => {
+    const allowed = await api('GET', '/api/health', { headers: { Origin: 'https://govbridge.test' } });
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.headers.get('access-control-allow-origin'), 'https://govbridge.test');
+    assert.match(allowed.headers.get('content-security-policy') || '', /script-src 'self'/);
+    assert.equal(allowed.headers.get('x-content-type-options'), 'nosniff');
+    const denied = await api('GET', '/api/health', { headers: { Origin: 'https://attacker.example' } });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.headers.get('access-control-allow-origin'), null);
+    const malformed = await api('POST', '/api/auth/login', { headers: { 'Content-Type': 'application/json' }, body: '{not-json' });
+    assert.equal(malformed.status, 400);
+    assert.equal(malformed.data.error, 'Invalid request.');
+  });
+
   test('full Phase 1 & Phase 2 workflow rules end-to-end', async () => {
     // 1. Setup admin with catalog preset
     const setup = await api('POST', '/api/setup/admin', {
+      headers: { 'X-Setup-Token': SETUP_TOKEN },
       body: {
         name: 'Admin User',
         email: 'admin@test.local',
         password: 'password123',
+        privacy_consent: true,
         loadCatalogPreset: true,
       },
     });
     assert.equal(setup.status, 201);
     const adminToken = setup.data.token;
+    assert.equal((await api('POST', '/api/auth/login', { body: { email: 'admin@test.local', password: 'password123' } })).status, 200, 'setup/legacy accounts remain usable without email verification');
+    assert.equal((await api('GET', `/api/auth/me?token=${encodeURIComponent(adminToken)}`)).status, 401, 'JWT in query string must not authenticate');
 
-    // 2. Register citizen & two agents
-    const c1 = (await api('POST', '/api/auth/register', {
-      body: { name: 'Citizen One', email: 'c1@test.local', password: 'password123', role: 'citizen', phone: '+919880011223' },
-    })).data;
-    const c2 = (await api('POST', '/api/auth/register', {
-      body: { name: 'Citizen Two', email: 'c2@test.local', password: 'password123', role: 'citizen', phone: '+919880011224' },
-    })).data;
-    const ag = (await api('POST', '/api/auth/register', {
-      body: { name: 'Agent One', email: 'ag@test.local', password: 'password123', role: 'agent', license_id: 'KA-LIC-01' },
-    })).data;
+    // 2. Register citizen & two agents. A fresh account cannot sign in until verified.
+    const c1Registration = await api('POST', '/api/auth/register', {
+      body: { name: 'Citizen One', email: 'c1@test.local', password: 'password123', role: 'citizen', phone: '+919880011223', privacy_consent: true },
+    });
+    assert.equal(c1Registration.status, 201);
+    assert.equal(c1Registration.data.token, undefined);
+    assert.equal((await api('POST', '/api/auth/login', { body: { email: 'c1@test.local', password: 'password123' } })).status, 403);
+    assert.equal((await api('POST', '/api/auth/verify-email', { body: { token: c1Registration.data.dev_verify_token } })).status, 200);
+    const c1 = (await api('POST', '/api/auth/login', { body: { email: 'c1@test.local', password: 'password123' } })).data;
+    const c2 = await registerAndLogin({ name: 'Citizen Two', email: 'c2@test.local', password: 'password123', role: 'citizen', phone: '+919880011224', privacy_consent: true });
+    const ag = await registerAndLogin({ name: 'Agent One', email: 'ag@test.local', password: 'password123', role: 'agent', license_id: 'KA-LIC-01', privacy_consent: true });
+
+    const deletionRequest = await api('POST', '/api/auth/data-deletion-request', { token: c1.token, body: { reason: 'Please review my account data.' } });
+    assert.equal(deletionRequest.status, 201);
+    assert.equal((await api('POST', '/api/auth/data-deletion-request', { token: c1.token, body: {} })).data.already_pending, true);
+    const adminDeletionList = await api('GET', '/api/admin/data-deletion-requests', { token: adminToken });
+    assert.equal(adminDeletionList.status, 200);
+    assert.equal(adminDeletionList.data.requests[0].requester_email, 'c1@test.local');
+    assert.equal((await api('PATCH', `/api/admin/data-deletion-requests/${deletionRequest.data.request_id}`, { token: adminToken, body: { status: 'reviewing', resolution_note: 'Reviewing manually.' } })).status, 200);
 
     assert.equal((await api('PATCH', `/api/admin/agents/${ag.user.id}/kyc`, {
       token: adminToken,
@@ -138,6 +255,7 @@ describe('GovBridge live server (Phase 1 & Phase 2)', () => {
       token: c1.token,
       body: {
         service_id: inc.id,
+        privacy_consent: true,
         applicant_name: 'Citizen One',
         applicant_phone: '+919880011223',
         district: 'Bengaluru Urban',
@@ -170,6 +288,9 @@ describe('GovBridge live server (Phase 1 & Phase 2)', () => {
 
     const u1 = await uploadDoc(reqA.id, inc.checklist[0], VALID_PNG, 'image/png', 'aadhaar.png');
     assert.equal(u1.status, 201);
+    const privateDocId = u1.data.request.documents.find((d) => d.is_latest === 1).id;
+    assert.equal((await api('GET', `/api/documents/${privateDocId}/file`, { token: c1.token })).status, 200, 'Bearer authorization still permits file download');
+    assert.equal((await api('GET', `/api/documents/${privateDocId}/file?token=${encodeURIComponent(c1.token)}`)).status, 401, 'query token must not authorize document access');
     const u2 = await uploadDoc(reqA.id, inc.checklist[1]);
     assert.equal(u2.status, 201);
 
@@ -257,6 +378,10 @@ describe('GovBridge live server (Phase 1 & Phase 2)', () => {
       token: ag.token,
       body: { govt_ack_number: 'RD00001122KA' },
     })).status, 200);
+    const publicStatus = await api('GET', `/api/public/verify/${reqA.ref_id}`);
+    assert.equal(publicStatus.status, 200);
+    assert.notEqual(publicStatus.data.record.govt_ack_masked, 'RD00001122KA');
+    assert.match(publicStatus.data.record.govt_ack_masked, /\*+KA$/);
 
     // Issue WITHOUT file fails (400)
     const noFileIssue = new FormData();
@@ -321,6 +446,7 @@ describe('GovBridge live server (Phase 1 & Phase 2)', () => {
       token: c2.token,
       body: {
         service_id: inc.id,
+        privacy_consent: true,
         applicant_name: 'Citizen Two',
         applicant_phone: '+919880011224',
         district: 'Mysuru',
@@ -366,8 +492,9 @@ describe('GovBridge live server (Phase 1 & Phase 2)', () => {
   test('login endpoint enforces rate limit with 429 and Retry-After', async () => {
     let lastStatus = 0;
     let retryAfter = null;
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 101; i++) {
       const r = await api('POST', '/api/auth/login', {
+        headers: { 'X-Forwarded-For': `198.51.100.${i + 1}` },
         body: { email: 'nobody@test.local', password: 'wrong' },
       });
       lastStatus = r.status;

@@ -2,24 +2,27 @@ FROM node:22-slim
 
 WORKDIR /app
 
-# Install dependencies first for better layer caching
+# Install dependencies first for better layer caching.
 COPY package*.json ./
 RUN npm ci
 
-# Copy application source and build live frontend into docs/
+# Build the live frontend into docs/; persistent application data is mounted separately.
 COPY . .
 ENV VITE_DEMO_MODE=false
 RUN npm run build
 
-# Persistent storage directories (mount a volume here in production)
+# These directories are mount points in deployment; configure the volume as writable.
 RUN mkdir -p /var/data/uploads /var/data/backups
 
-ENV NODE_ENV=production
-ENV PORT=5000
-ENV DB_PATH=/var/data/govbridge.sqlite
-ENV UPLOAD_DIR=/var/data/uploads
-ENV BACKUP_DIR=/var/data/backups
+ENV NODE_ENV=production \
+    PORT=5000 \
+    DB_PATH=/var/data/govbridge.sqlite \
+    UPLOAD_DIR=/var/data/uploads \
+    BACKUP_DIR=/var/data/backups \
+    BACKUP_KEEP=14 \
+    TRUST_PROXY=0
 
+# Set APP_URL (HTTPS) and SETUP_TOKEN at runtime. Supply JWT_SECRET at runtime too.
 EXPOSE 5000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
