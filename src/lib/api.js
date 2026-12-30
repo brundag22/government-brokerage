@@ -116,14 +116,14 @@ export function resetDemoData() {
   return resetDemoDb();
 }
 
-export async function apiRequest(path, { method = 'GET', body = null, isFormData = false } = {}) {
+export async function apiRequest(path, { method = 'GET', body = null, isFormData = false, headers: additionalHeaders = {} } = {}) {
   const token = getToken();
 
   if (isDemoMode()) {
     return demoRequest(method, path, { body, token, isFormData });
   }
 
-  const headers = {};
+  const headers = { ...additionalHeaders };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (!isFormData && body !== null) {
     headers['Content-Type'] = 'application/json';

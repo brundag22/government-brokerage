@@ -44,8 +44,6 @@ export function authenticate(req, res, next) {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     token = authHeader.slice(7).trim();
-  } else if (req.query?.token) {
-    token = String(req.query.token);
   }
 
   if (!token) {

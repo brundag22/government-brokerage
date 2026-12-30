@@ -43,6 +43,11 @@ export function initDatabase() {
       phone TEXT DEFAULT '',
       district TEXT DEFAULT '',
       is_active INTEGER NOT NULL DEFAULT 1,
+      email_verified INTEGER NOT NULL DEFAULT 0,
+      email_verified_at TEXT,
+      email_verification_required INTEGER NOT NULL DEFAULT 0,
+      privacy_consent_at TEXT,
+      privacy_notice_version TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -130,6 +135,8 @@ export function initDatabase() {
       taluk TEXT DEFAULT '',
       purpose TEXT DEFAULT '',
       notes TEXT DEFAULT '',
+      privacy_consent_at TEXT,
+      privacy_notice_version TEXT,
       govt_fee_inr INTEGER NOT NULL CHECK (govt_fee_inr >= 0),
       agent_fee_inr INTEGER NOT NULL CHECK (agent_fee_inr >= 0),
       total_fee_inr INTEGER NOT NULL CHECK (total_fee_inr >= 0),
@@ -288,6 +295,20 @@ export function initDatabase() {
       processed_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    -- 16. Account deletion requests are reviewed manually; records are never auto-erased.
+    CREATE TABLE IF NOT EXISTS data_deletion_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER,
+      requester_name TEXT NOT NULL,
+      requester_email TEXT NOT NULL,
+      reason TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'reviewing', 'completed', 'declined')),
+      resolution_note TEXT DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      resolved_at TEXT,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+    );
+
     -- Indexes for performance
     CREATE INDEX IF NOT EXISTS idx_requests_citizen ON requests(citizen_id);
     CREATE INDEX IF NOT EXISTS idx_requests_agent ON requests(agent_id);
@@ -301,6 +322,7 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, is_read, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens(user_id, purpose);
     CREATE INDEX IF NOT EXISTS idx_request_messages_req ON request_messages(request_id, id ASC);
+    CREATE INDEX IF NOT EXISTS idx_data_deletion_status ON data_deletion_requests(status, created_at DESC);
   `);
 
   runMigrations();
@@ -320,6 +342,10 @@ function runMigrations() {
   // 2. Phase 3 columns: users email verification
   ensureColumn('users', 'email_verified', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('users', 'email_verified_at', 'TEXT');
+  // Keep accounts created before this feature usable; only new registrations set this flag.
+  ensureColumn('users', 'email_verification_required', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('users', 'privacy_consent_at', 'TEXT');
+  ensureColumn('users', 'privacy_notice_version', 'TEXT');
 
   // 3. Phase 3 columns: services detail metadata & per-service form schema (default unverified/sample)
   ensureColumn('services', 'eligibility_text', "TEXT DEFAULT ''");
@@ -329,6 +355,8 @@ function runMigrations() {
 
   // 4. Phase 3 column: requests per-service form data
   ensureColumn('requests', 'form_data_json', "TEXT DEFAULT '{}'");
+  ensureColumn('requests', 'privacy_consent_at', 'TEXT');
+  ensureColumn('requests', 'privacy_notice_version', 'TEXT');
 
   // 5. Phase 1 escrow table rebuild if missing partially_refunded / refund_amount_inr
   const escRow = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'escrow_transactions'").get();

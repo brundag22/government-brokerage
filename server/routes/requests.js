@@ -234,6 +234,9 @@ router.get('/', authenticate, (req, res) => {
 
 // Citizen creates a new request with server-calculated fees and simulated escrow
 router.post('/', authenticate, requireRole('citizen'), (req, res) => {
+  if (req.body?.privacy_consent !== true) {
+    return res.status(400).json({ error: 'Please review the privacy notice and consent before submitting a request.' });
+  }
   const serviceId = Number(req.body?.service_id);
   const applicantName = String(req.body?.applicant_name || req.user.name).trim();
   const applicantPhone = String(req.body?.applicant_phone || req.user.phone || '').trim();
@@ -305,8 +308,9 @@ router.post('/', authenticate, requireRole('citizen'), (req, res) => {
     const info = db.prepare(`
       INSERT INTO requests (
         ref_id, citizen_id, service_id, stage, applicant_name, applicant_phone,
-        district, taluk, purpose, notes, form_data_json, govt_fee_inr, agent_fee_inr, total_fee_inr, sla_due_at
-      ) VALUES (?, ?, ?, 'submitted', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        district, taluk, purpose, notes, privacy_consent_at, privacy_notice_version,
+        form_data_json, govt_fee_inr, agent_fee_inr, total_fee_inr, sla_due_at
+      ) VALUES (?, ?, ?, 'submitted', ?, ?, ?, ?, ?, ?, datetime('now'), 'draft-1', ?, ?, ?, ?, ?)
     `).run(
       refId, req.user.id, service.id, applicantName, applicantPhone,
       district, taluk, purpose, notes, JSON.stringify(cleanFormData), govtFee, agentFee, totalFee, slaDue

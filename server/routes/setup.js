@@ -4,8 +4,15 @@ import { db, withTransaction } from '../db.js';
 import { signToken } from '../middleware/auth.js';
 import { writeAudit } from '../utils/audit.js';
 import { KARNATAKA_CATALOG_PRESET } from '../utils/catalogPreset.js';
+import crypto from 'node:crypto';
+import { createRateLimiter } from '../middleware/rateLimit.js';
 
 const router = Router();
+const setupLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: Number(process.env.SETUP_RATE_LIMIT_MAX || 5),
+  message: 'Too many setup attempts. Please wait before trying again.',
+});
 
 export function hasAdminUser() {
   const row = db.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin'").get();
@@ -14,20 +21,27 @@ export function hasAdminUser() {
 
 router.get('/status', (_req, res) => {
   const needsSetup = !hasAdminUser();
-  const counts = db.prepare(`
-    SELECT
-      (SELECT COUNT(*) FROM services) AS services,
-      (SELECT COUNT(*) FROM users) AS users,
-      (SELECT COUNT(*) FROM requests) AS requests
-  `).get();
   res.json({
     needsSetup,
     mode: 'live',
-    counts,
   });
 });
 
-router.post('/admin', (req, res) => {
+router.post('/admin', setupLimiter, (req, res) => {
+  const configuredToken = String(process.env.SETUP_TOKEN || '');
+  const suppliedToken = String(req.get('x-setup-token') || req.body?.setup_token || '');
+  const configured = Buffer.from(configuredToken);
+  const supplied = Buffer.from(suppliedToken);
+  const tokenValid = configured.length >= 32 && supplied.length === configured.length && crypto.timingSafeEqual(configured, supplied);
+  if (!tokenValid) {
+    return res.status(configured.length >= 32 ? 401 : 503).json({
+      error: configured.length >= 32 ? 'A valid setup token is required.' : 'First-admin setup is not configured.',
+    });
+  }
+  if (req.body?.privacy_consent !== true) {
+    return res.status(400).json({ error: 'Please review the privacy notice and consent before creating the administrator account.' });
+  }
+
   const name = String(req.body?.name || '').trim();
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
@@ -57,8 +71,8 @@ router.post('/admin', (req, res) => {
       }
 
       const info = db.prepare(`
-        INSERT INTO users (name, email, password_hash, role, phone, district)
-        VALUES (?, ?, ?, 'admin', ?, ?)
+        INSERT INTO users (name, email, password_hash, role, phone, district, privacy_consent_at, privacy_notice_version)
+        VALUES (?, ?, ?, 'admin', ?, ?, datetime('now'), 'draft-1')
       `).run(name, email, passwordHash, phone, district);
 
       const user = db

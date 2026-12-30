@@ -48,6 +48,7 @@ export function CitizenPortal({ user, initialApplyService = null, onConsumeIniti
   });
   const [dynamicFormData, setDynamicFormData] = useState({});
   const [wizardFiles, setWizardFiles] = useState({});
+  const [privacyConsent, setPrivacyConsent] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   // Request detail, v2 re-upload, receipt, rating, dispute
@@ -101,6 +102,7 @@ export function CitizenPortal({ user, initialApplyService = null, onConsumeIniti
       setWizardStep(1);
       setDynamicFormData({});
       setWizardFiles({});
+      setPrivacyConsent(false);
       setWizardOpen(true);
       onConsumeInitialApply?.();
     }
@@ -120,6 +122,7 @@ export function CitizenPortal({ user, initialApplyService = null, onConsumeIniti
     setWizardStep(1);
     setDynamicFormData({});
     setWizardFiles({});
+    setPrivacyConsent(false);
     setWizardOpen(true);
   };
 
@@ -131,6 +134,7 @@ export function CitizenPortal({ user, initialApplyService = null, onConsumeIniti
         method: 'POST',
         body: {
           service_id: selectedService.id,
+          privacy_consent: privacyConsent,
           ...wizardForm,
           form_data: dynamicFormData,
           defer_payment: false,
@@ -471,7 +475,7 @@ export function CitizenPortal({ user, initialApplyService = null, onConsumeIniti
                   <div>
                     <div className="divider" />
                     <div className="fee-row text-xs">
-                      <span className="text-secondary">Statutory Govt Fee</span>
+                      <span className="text-secondary">Sample Govt Charge</span>
                       <span className="mono">{formatINR(svc.govt_fee_inr)}</span>
                     </div>
                     <div className="fee-row text-xs">
@@ -479,9 +483,10 @@ export function CitizenPortal({ user, initialApplyService = null, onConsumeIniti
                       <span className="mono">{formatINR(svc.max_agent_fee_inr)}</span>
                     </div>
                     <div className="fee-row" style={{ fontWeight: 600, marginBottom: 10 }}>
-                      <span>Total Cap</span>
+                      <span>Total Test-Mode Cap</span>
                       <span className="mono" style={{ color: 'var(--accent-teal-hover)' }}>{formatINR(svc.max_total_fee_inr)}</span>
                     </div>
+                    <p className="text-xs text-muted">Catalog amounts are sample estimates, not an official fee schedule. Confirm current charges directly with the government department.</p>
                     <button type="button" className="btn btn-primary btn-sm" style={{ width: '100%' }} onClick={() => startWizardWith(svc)}>
                       Start 4-Step Request <ArrowRight size={13} />
                     </button>
@@ -558,11 +563,16 @@ export function CitizenPortal({ user, initialApplyService = null, onConsumeIniti
               <div className="stack">
                 <p className="text-sm text-secondary">{selectedService.description}</p>
                 <div className="glass-card">
-                  <div className="fee-row"><span>Statutory Government Fee</span><span className="mono">{formatINR(selectedService.govt_fee_inr)}</span></div>
+                  <div className="fee-row"><span>Sample Government Charge</span><span className="mono">{formatINR(selectedService.govt_fee_inr)}</span></div>
                   <div className="fee-row"><span>Maximum Agent Facilitation Fee (Server-Enforced)</span><span className="mono">{formatINR(selectedService.max_agent_fee_inr)}</span></div>
                   <div className="divider" />
                   <div className="fee-row" style={{ fontWeight: 600 }}><span>Total Payable into Simulated Escrow</span><span className="mono" style={{ color: 'var(--accent-teal-hover)' }}>{formatINR(selectedService.max_total_fee_inr)}</span></div>
+                  <p className="text-xs text-muted" style={{ marginTop: 8 }}>Sample catalog amount only. Confirm current government charges on the official portal. All payments in this release are simulated/test mode.</p>
                 </div>
+                <label className="consent-check glass-card" style={{ padding: 14 }}>
+                  <input type="checkbox" required checked={privacyConsent} onChange={(e) => setPrivacyConsent(e.target.checked)} />
+                  <span>I have reviewed the <a href="#/info/privacy" target="_blank" rel="noreferrer">privacy notice</a>. I consent to using my details and any selected documents for this GovBridge request. This does not submit my application to a government department.</span>
+                </label>
                 <div className="stack-sm">
                   <div className="text-xs text-muted" style={{ fontWeight: 600 }}>Required Checklist</div>
                   {(selectedService.checklist || []).map((c) => (
@@ -670,7 +680,7 @@ export function CitizenPortal({ user, initialApplyService = null, onConsumeIniti
                   <div className="row-between"><strong>{selectedService.name}</strong><span className="badge badge-blue mono">{selectedService.sla_days}d SLA</span></div>
                   <div className="text-sm text-secondary">{wizardForm.applicant_name} · {wizardForm.district}{wizardForm.taluk ? `, ${wizardForm.taluk}` : ''}</div>
                   <div className="divider" />
-                  <div className="fee-row"><span>Statutory Govt Fee</span><span className="mono">{formatINR(selectedService.govt_fee_inr)}</span></div>
+                  <div className="fee-row"><span>Sample Govt Charge</span><span className="mono">{formatINR(selectedService.govt_fee_inr)}</span></div>
                   <div className="fee-row"><span>Capped Agent Fee</span><span className="mono">{formatINR(selectedService.max_agent_fee_inr)}</span></div>
                   <div className="fee-row" style={{ fontWeight: 700, fontSize: 15 }}><span>Simulated Escrow Hold</span><span className="mono" style={{ color: 'var(--accent-teal-hover)' }}>{formatINR(selectedService.max_total_fee_inr)}</span></div>
                 </div>
@@ -685,7 +695,7 @@ export function CitizenPortal({ user, initialApplyService = null, onConsumeIniti
                 <ArrowLeft size={14} /> {wizardStep === 1 ? 'Cancel' : 'Back'}
               </button>
               {wizardStep < 4 ? (
-                <button type="button" className="btn btn-primary" onClick={() => setWizardStep((s) => s + 1)}>
+                <button type="button" className="btn btn-primary" disabled={wizardStep === 1 && !privacyConsent} onClick={() => setWizardStep((s) => s + 1)}>
                   Next Step <ArrowRight size={14} />
                 </button>
               ) : (

@@ -43,10 +43,10 @@ export function LandingPage({ demoMode = false, onNavigate, onOpenService, onDem
         <section className="glass-elevated" style={{ padding: '42px 32px' }}>
           <div style={{ maxWidth: 740 }} className="stack">
             <h1 style={{ fontSize: 34, lineHeight: 1.15, letterSpacing: '-0.03em' }}>
-              Transparent, fee-capped certificate facilitation with verifiable accountability.
+              Clear, fee-capped assistance for navigating certificate services.
             </h1>
             <p style={{ fontSize: 15, lineHeight: 1.6 }}>
-              GovBridge pairs citizens with KYC-verified agents under server-calculated statutory and capped facilitation fees, simulated escrow protection, versioned document review, and PII-free public reference verification.
+              GovBridge is an independent pilot for organizing requests, reviewing documents and tracking platform activity. It does not file applications with a department. Sample fees and timelines must be checked on the official portal.
             </p>
             <div className="row" style={{ flexWrap: 'wrap', gap: 10, marginTop: 4 }}>
               <button type="button" className="btn btn-primary" onClick={() => onNavigate('register')}>
@@ -65,7 +65,7 @@ export function LandingPage({ demoMode = false, onNavigate, onOpenService, onDem
             </div>
           </div>
 
-          {stats && (
+          {stats && !demoMode && (
             <div className="kpi-grid" style={{ marginTop: 32 }}>
               <div className="glass-card kpi-card">
                 <div className="kpi-label">Active Services <Scale size={15} color="var(--accent-teal-hover)" /></div>
@@ -168,7 +168,7 @@ export function LandingPage({ demoMode = false, onNavigate, onOpenService, onDem
           <div className="row-between">
             <div>
               <h2 style={{ fontSize: 19 }}>Transparent Fee-Capped Service Catalog</h2>
-              <p className="text-sm text-secondary">Statutory government fees and server-enforced maximum agent facilitation fees.</p>
+              <p className="text-sm text-secondary">Catalog estimates only. Confirm current requirements and government charges through the relevant official portal.</p>
             </div>
           </div>
           <div className="catalog-grid">
@@ -184,7 +184,7 @@ export function LandingPage({ demoMode = false, onNavigate, onOpenService, onDem
                 <p className="text-xs text-muted">{svc.department} · {svc.sla_days}d est.</p>
                 <div className="divider" />
                 <div className="fee-row text-xs">
-                  <span className="text-secondary">Sample Govt Fee</span>
+                  <span className="text-secondary">Sample Govt Charge</span>
                   <span className="mono">{formatINR(svc.govt_fee_inr)}</span>
                 </div>
                 <div className="fee-row text-xs">

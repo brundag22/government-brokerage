@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { spawn, spawnSync } from 'node:child_process';
 import { getNextAction } from '../src/lib/nextAction.js';
 
@@ -11,6 +12,7 @@ const PORT = 5094;
 const BASE = `http://127.0.0.1:${PORT}`;
 const WEBHOOK_SECRET = 'test-webhook-secret-xyz-123';
 const SIMULATOR_SECRET = 'local-test-simulator-secret';
+const SETUP_TOKEN = 'test-first-admin-setup-token-32-characters-minimum';
 
 let tmpRoot;
 let dbPath;
@@ -41,6 +43,23 @@ async function api(method, url, { token, body, headers: extraHeaders = {} } = {}
   const ct = res.headers.get('content-type') || '';
   const data = ct.includes('application/json') ? await res.json() : await res.text();
   return { status: res.status, data };
+}
+
+function readDb(sql, ...params) {
+  const database = new DatabaseSync(dbPath);
+  try { return database.prepare(sql).get(...params); }
+  finally { database.close(); }
+}
+
+async function registerAndLogin(body) {
+  const registered = await api('POST', '/api/auth/register', { body });
+  assert.equal(registered.status, 201);
+  assert.equal(registered.data.token, undefined);
+  assert.ok(registered.data.dev_verify_token);
+  assert.equal((await api('POST', '/api/auth/verify-email', { body: { token: registered.data.dev_verify_token } })).status, 200);
+  const login = await api('POST', '/api/auth/login', { body: { email: body.email, password: body.password } });
+  assert.equal(login.status, 200);
+  return { status: registered.status, data: { ...registered.data, ...login.data } };
 }
 
 describe('Phase 2: guided next-action helper', () => {
@@ -75,11 +94,15 @@ describe('Phases 3, 4 & 5: auth tokens, service forms, messaging, Razorpay test 
     child = spawn('node', ['server/index.js'], {
       env: {
         ...process.env,
+        NODE_ENV: 'test',
         PORT: String(PORT),
         DB_PATH: dbPath,
         UPLOAD_DIR: uploadDir,
         BACKUP_DIR: backupDir,
         JWT_SECRET: 'test-only-random-secret-key-at-least-32-chars-long',
+        SETUP_TOKEN,
+        APP_URL: 'https://govbridge.test',
+        TRUST_PROXY: 'false',
         RAZORPAY_WEBHOOK_SECRET: WEBHOOK_SECRET,
         RAZORPAY_TEST_SIMULATOR: 'true',
       },
@@ -103,17 +126,39 @@ describe('Phases 3, 4 & 5: auth tokens, service forms, messaging, Razorpay test 
 
   test('Phase 3: email verification, password reset, service detail, dynamic forms, messaging RBAC', async () => {
     const admin = (await api('POST', '/api/setup/admin', {
-      body: { name: 'Admin', email: 'admin@p3.local', password: 'password123', loadCatalogPreset: true },
+      headers: { 'X-Setup-Token': SETUP_TOKEN },
+      body: { name: 'Admin', email: 'admin@p3.local', password: 'password123', privacy_consent: true, loadCatalogPreset: true },
     })).data;
+    assert.equal((await api('POST', '/api/auth/login', { body: { email: 'admin@p3.local', password: 'password123' } })).status, 200, 'unverified legacy/admin accounts are not locked out');
+    const adminConsent = readDb('SELECT privacy_consent_at, privacy_notice_version FROM users WHERE email = ?', 'admin@p3.local');
+    assert.ok(adminConsent.privacy_consent_at);
+    assert.equal(adminConsent.privacy_notice_version, 'draft-1');
+    const workbookResponse = await fetch(`${BASE}/api/admin/export/xlsx`, { headers: { Authorization: `Bearer ${admin.token}` } });
+    assert.equal(workbookResponse.status, 200);
+    assert.match(workbookResponse.headers.get('content-type') || '', /spreadsheetml\.sheet/i);
+    const workbookBytes = new Uint8Array(await workbookResponse.arrayBuffer());
+    assert.deepEqual(Array.from(workbookBytes.slice(0, 2)), [0x50, 0x4b], 'XLSX workbook is a ZIP container');
 
     // Register citizen -> verify email (single use)
     const reg = await api('POST', '/api/auth/register', {
-      body: { name: 'Maya', email: 'maya@p3.local', password: 'oldpassword1', role: 'citizen', phone: '+919900112233' },
+      body: { name: 'Maya', email: 'maya@p3.local', password: 'oldpassword1', role: 'citizen', phone: '+919900112233', privacy_consent: true },
     });
     assert.equal(reg.status, 201);
+    assert.equal(reg.data.token, undefined);
     assert.ok(reg.data.dev_verify_token);
-    assert.equal((await api('POST', '/api/auth/verify-email', { body: { token: reg.data.dev_verify_token } })).status, 200);
-    assert.equal((await api('POST', '/api/auth/verify-email', { body: { token: reg.data.dev_verify_token } })).status, 409);
+    const accountConsent = readDb('SELECT privacy_consent_at, privacy_notice_version FROM users WHERE email = ?', 'maya@p3.local');
+    assert.ok(accountConsent.privacy_consent_at);
+    assert.equal(accountConsent.privacy_notice_version, 'draft-1');
+    const pendingEmailLogin = await api('POST', '/api/auth/login', { body: { email: 'maya@p3.local', password: 'oldpassword1' } });
+    assert.equal(pendingEmailLogin.status, 403, 'new accounts must verify email before sign-in');
+    const resend = await api('POST', '/api/auth/resend-verification', { body: { email: 'maya@p3.local' } });
+    assert.equal(resend.status, 200);
+    assert.ok(resend.data.dev_verify_token);
+    assert.equal((await api('POST', '/api/auth/verify-email', { body: { token: reg.data.dev_verify_token } })).status, 409, 'resending invalidates the prior token');
+    assert.equal((await api('POST', '/api/auth/verify-email', { body: { token: resend.data.dev_verify_token } })).status, 200);
+    assert.equal((await api('POST', '/api/auth/verify-email', { body: { token: resend.data.dev_verify_token } })).status, 409);
+    const unknownResend = await api('POST', '/api/auth/resend-verification', { body: { email: 'unknown@p3.local' } });
+    assert.equal(unknownResend.data.message, resend.data.message, 'resend response does not reveal whether an account exists');
 
     // Forgot & reset password (single use, generic response)
     const fpUnknown = await api('POST', '/api/auth/forgot-password', { body: { email: 'nope@p3.local' } });
@@ -146,7 +191,7 @@ describe('Phases 3, 4 & 5: auth tokens, service forms, messaging, Razorpay test 
     // Missing required per-service form field rejected (400)
     const badForm = await api('POST', '/api/requests', {
       token: citizenToken,
-      body: { service_id: svc.id, applicant_name: 'Maya', applicant_phone: '+919900112233', district: 'Mysuru', form_data: {} },
+      body: { service_id: svc.id, privacy_consent: true, applicant_name: 'Maya', applicant_phone: '+919900112233', district: 'Mysuru', form_data: {} },
     });
     assert.equal(badForm.status, 400);
 
@@ -155,6 +200,7 @@ describe('Phases 3, 4 & 5: auth tokens, service forms, messaging, Razorpay test 
       token: citizenToken,
       body: {
         service_id: svc.id,
+        privacy_consent: true,
         applicant_name: 'Maya',
         applicant_phone: '+919900112233',
         district: 'Mysuru',
@@ -164,13 +210,13 @@ describe('Phases 3, 4 & 5: auth tokens, service forms, messaging, Razorpay test 
     });
     assert.equal(reqRes.status, 201);
     const reqObj = reqRes.data.request;
+    assert.ok(reqObj.privacy_consent_at);
+    assert.equal(reqObj.privacy_notice_version, 'draft-1');
     assert.equal(reqObj.escrow_status, 'initiated');
     assert.equal(reqObj.form_data.annual_income_inr, 150000);
 
     // Messaging RBAC
-    const other = (await api('POST', '/api/auth/register', {
-      body: { name: 'Other', email: 'other@p3.local', password: 'password123', role: 'citizen' },
-    })).data;
+    const other = (await registerAndLogin({ name: 'Other', email: 'other@p3.local', password: 'password123', role: 'citizen', privacy_consent: true })).data;
     assert.equal((await api('GET', `/api/requests/${reqObj.id}/messages`, { token: other.token })).status, 403);
     assert.equal((await api('POST', `/api/requests/${reqObj.id}/messages`, { token: other.token, body: { body: 'hi' } })).status, 403);
 

@@ -41,8 +41,8 @@ router.get('/verify/:refId', (req, res) => {
   // Mask certificate/ack numbers slightly if present while remaining verifiable
   const maskMid = (val) => {
     if (!val) return '';
-    if (val.length <= 6) return val;
-    return `${val.slice(0, 3)}${'*'.repeat(Math.min(4, val.length - 6))}${val.slice(-3)}`;
+    const visibleSuffix = val.length > 2 ? val.slice(-2) : '';
+    return `${'*'.repeat(Math.max(3, val.length - visibleSuffix.length))}${visibleSuffix}`;
   };
 
   res.json({

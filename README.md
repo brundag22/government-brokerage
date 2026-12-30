@@ -1,134 +1,82 @@
 # GovBridge
 
-**Transparent, fee-capped civic certificate facilitation platform** built with Node.js, Express, built-in SQLite (`node:sqlite` with foreign keys and WAL mode), JWT, bcryptjs, Multer, `node-xlsx`, React 18 + Vite, and Chart.js.
+GovBridge is an independent civic-service facilitation pilot built with React 18, Vite, Express, Node.js (`>=22.5.0`), SQLite (`node:sqlite`), JWT, bcryptjs and Multer. It has a live Node/SQLite mode and a separate browser-only sample-data demo in `docs/`.
 
-Dual-deployable:
-- **Live Backend Mode**: Express + `node:sqlite` starting cleanly with **First-Admin Setup**.
-- **Static Demo Mode (`docs/`)**: Self-contained Vite bundle with `Staticfile` (`root: docs`) and a `localStorage` backend emulator pre-loaded with realistic Karnataka sample records for GitHub Pages and Wasmer Edge.
+> **Important:** GovBridge is not a government website and is not affiliated with, endorsed by, or operated by a government agency. It does not issue certificates or submit applications to government portals automatically. Catalog amounts and timing are samples unless independently confirmed. All payment and escrow actions are simulated or test-mode only; this release must not be used to accept real funds.
 
-> **Disclaimer:** GovBridge uses **simulated escrow** for demonstration purposes and is an independent open-source civic facilitation platform **not affiliated with or endorsed by any government agency**.
+## Start locally
 
----
-
-## Tech Stack
-
-- **Backend**: Node.js `>=22.5`, Express, `node:sqlite` (`DatabaseSync`, `PRAGMA foreign_keys = ON`, `PRAGMA journal_mode = WAL`), `jsonwebtoken`, `bcryptjs`, `multer` (private RBAC-gated uploads, PDF/JPEG/PNG/WebP up to 5 MB), `node-xlsx`, `qrcode`
-- **Frontend**: React 18, Vite 6, Chart.js 4, `lucide-react`, Vanilla CSS (restrained civic glassmorphism)
-- **Design**: Deep slate obsidian dark theme (`#070B14`) with persisted light mode toggle, two-layer frosted glass surfaces (`backdrop-filter: blur(18px)`), civic teal (`#0D9488`) & steel-blue accents, `Inter` + `JetBrains Mono` (`tabular-nums`), skeleton loaders, print-ready SVG QR acknowledgement receipts
-
----
-
-## Normalized 11-Table SQLite Schema
-
-1. `users` — Citizen, Agent, and Admin accounts
-2. `agent_profiles` — Facilitator license, district, KYC status, rating, completed count
-3. `service_categories` — Grouped certificate categories
-4. `services` — Statutory govt fee, server-enforced max agent fee cap, SLA days
-5. `service_checklist_items` — Per-service required/optional document rules
-6. `requests` — 7-stage lifecycle (`submitted` → `assigned` → `doc_review` → `action_required` → `govt_processing` → `issued` → `completed`)
-7. `request_documents` — Versioned uploads (`v1`, `v2`, ...) with `is_latest` and locked approved files
-8. `escrow_transactions` — Simulated escrow ledger (`initiated` → `held` → `released` / `refunded`)
-9. `ratings` — Unique 1–5 citizen reviews per completed request
-10. `disputes` — Escalated issues resolved by Admin refund desk
-11. `audit_logs` — Immutable append-only audit trail
-
----
-
-## Quick Start (Live Backend Mode)
+Use Node.js 22.5 or later. Copy `.env.example` to `.env`, provide local-only random development values for the secrets, and leave `.env` untracked. For the Vite development server, set `APP_URL=http://localhost:5173`; if using the built app through `npm start`, set it to `http://localhost:5000`.
 
 ```bash
-npm install
-npm run build
-npm start
+npm ci
+npm test
+npm run dev:server   # Express API on :5000
+npm run dev          # Vite on :5173; /api is proxied
 ```
 
-Open `http://localhost:5000`. On first launch, GovBridge presents the **First-Admin Setup** screen. Optionally check **Load starter fee-capped service definitions** to populate the catalog (zero mock users or requests are seeded in live mode).
+The initial administrator setup requires `SETUP_TOKEN` and privacy consent. Existing accounts can continue to sign in whether or not they have completed email verification. Registration and password-reset emails require an email delivery webhook in production; without one, production logs a warning and skips delivery.
 
-### Development Mode
-
-Run the API and Vite dev server in two terminals:
+## Build modes
 
 ```bash
-npm run dev:server   # Express API on http://localhost:5000
-npm run dev          # Vite dev server on http://localhost:5173 (proxied /api)
+npm run build       # Live frontend bundle in docs/ for the Node service
+npm run build:docs  # Browser-only demo bundle in docs/ for static hosting
+npm run test        # Node test suite
 ```
 
----
+The committed `docs/` directory is intended to remain the static demo, not the live Node production bundle. Do not publish `docs/` as though it were the live backend: demo data is stored in the browser and does not provide server-side account, document, or payment services. The CI workflow tests the app and builds both modes.
 
-## Static Demo Bundle (`docs/` for Wasmer Edge & GitHub Pages)
+Demo accounts (password `demo`) are available only in demo mode: `citizen@govbridge.demo`, `agent@govbridge.demo`, and `admin@govbridge.demo`.
+
+## Product and privacy notes
+
+The app retains its citizen, facilitator-agent and administrator workflows, including fee-cap settings, request tracking, private role-gated uploads, document review, reference lookup, disputes, audit history and simulated escrow. A GovBridge reference is an internal workflow identifier, not proof that an official application was filed. Review catalog data and confirm current fees, eligibility and timelines directly with the responsible department.
+
+The public information area includes About, How It Works, Fees, FAQ, Contact and Grievance information. Privacy, Terms and Refund content is explicitly marked **Draft: needs legal review**. Contact details not supplied by the operator remain placeholders. The retention statement is a proposed rule; deletion requests are queued for manual review and data is not automatically purged. The operator must implement and document actual retention, backup-expiry and deletion procedures before public launch.
+
+Verified official portal directories linked in the UI include [Seva Sindhu](https://sevasindhu.karnataka.gov.in/Sevasindhu/DepartmentServices), [Nadakacheri](https://nadakacheri.karnataka.gov.in/ajsk), and [Karnataka Land Records](https://landrecords.karnataka.gov.in/). These are directory/portal routes, not a guarantee that a specific service is currently available through each link. Check the destination and current requirements before relying on it.
+
+## Deploy the live Node app on Render
+
+The `render.yaml` blueprint targets a **Node web service**, runs `npm ci && npm run build`, starts `npm start`, and mounts a 2 GB persistent disk at `/var/data` for SQLite, uploads and local backup snapshots. It is not a static-site deployment.
+
+1. Push or merge the `official-hosting` branch through your normal release process. In your Render account, connect `brundag22/government-brokerage`, select the branch you intend to deploy, and create a Blueprint/Web Service from its `render.yaml`. This change itself is intended for `official-hosting`; it does not require pushing to `main`.
+2. During setup, provide the required `APP_URL` as the exact public HTTPS origin (for example, `https://your-service.onrender.com`, with no path) and a unique `SETUP_TOKEN` containing at least 32 characters. Generate a token with `openssl rand -hex 32`; store it in a password manager and enter it only in Render's secret environment settings. Never place it in the repository or a frontend variable. The server refuses production startup without HTTPS `APP_URL` and a sufficiently long setup token. `JWT_SECRET` is generated by the Render blueprint; do not reuse the setup token.
+3. The blueprint sets `TRUST_PROXY=1` for Render's reverse proxy, `NODE_ENV=production`, `VITE_DEMO_MODE=false`, and database/upload/backup paths beneath `/var/data`. Keep the persistent disk attached. Do not enable live payments; payment credentials in this release are for test mode only.
+4. Configure an email relay/webhook account and verified sender before relying on account verification or password reset. Set `MAIL_WEBHOOK_URL`, optional `MAIL_WEBHOOK_TOKEN`, and `MAIL_FROM` in Render. The app sends JSON with `from`, `to`, `subject` and `text`; the webhook must accept that payload and return a successful HTTP status. Test registration, verification, password reset and delivery failures end-to-end.
+5. Wait for the health check at `/api/health`, then open the HTTPS site and complete first-admin setup using the setup token. Store the secret securely; it cannot be retrieved from a committed file.
+6. Configure monitoring, operator contact details, legal review, retention/deletion operations and off-site backups before public launch. Smoke-test the admin, citizen and agent flows, email, upload/download authorization and restore process on the deployed service.
+
+### Costs and accounts
+
+You need a GitHub account with access to this repository and a Render account. A custom domain is optional and may cost extra. Production email delivery requires a provider account and an authorized sender; provider charges depend on your selection. No payment-provider account is required for simulated payments.
+
+Render's [official pricing page](https://render.com/pricing) was checked on 2026-12-30. At that time, the blueprint's `starter` compute tier (less than 1 CPU / 512 MB) was listed at **$7/month**, and persistent SSD was **$0.25/GB-month**. The configured 2 GB disk therefore adds **$0.50/month**, for an indicative total of **$7.50/month** before taxes, bandwidth or other charges. Prices and plan availability can change; confirm them in your Render account before deploying.
+
+## Docker deployment
+
+Build from the repository root with `docker build -t govbridge .`. Run the image behind an HTTPS reverse proxy, mount persistent writable storage at `/var/data`, and set `APP_URL` to its HTTPS public origin, `SETUP_TOKEN` to a unique random value of at least 32 characters, and `JWT_SECRET` to a separate random value of at least 32 characters. Set `TRUST_PROXY` to the hop count only when the reverse-proxy topology is known and trusted; use `0` if directly exposed. Example (replace values and configure TLS separately):
 
 ```bash
-npm run build:docs
+docker run --name govbridge \
+  -p 5000:5000 \
+  -v govbridge-data:/var/data \
+  -e APP_URL=https://govbridge.example \
+  -e SETUP_TOKEN='<unique-random-secret>' \
+  -e JWT_SECRET='<different-random-secret>' \
+  -e TRUST_PROXY=1 \
+  govbridge
 ```
 
-This builds the static demo bundle into `docs/` (with relative `./` base path). The repository root includes `Staticfile`:
+Do not expose the container directly to the public internet without HTTPS termination. Never bake credentials into a Docker image or pass real secrets in a shared shell history.
 
-```yaml
-root: docs
-```
+## Backups and restore
 
-Demo accounts (password: `demo`):
-- Citizen: `citizen@govbridge.demo`
-- Verified Agent: `agent@govbridge.demo`
-- Admin: `admin@govbridge.demo`
+The `npm run backup` script makes a consistent SQLite snapshot in `BACKUP_DIR` and prunes older snapshots according to `BACKUP_KEEP` (14 by default). On Render, run it from an authorized service shell or an operator-controlled scheduled runner with the same persistent disk mounted. The script does **not** back up uploaded documents, does not copy snapshots off the service disk, and this repository does not configure a recurring schedule or off-site storage. Before public use, automate encrypted off-site copies of both database snapshots and the `/var/data/uploads` tree, define access/retention controls, and test a restore. A copy on the same disk is not disaster recovery.
 
----
+For restore, stop the web service first. Preserve a copy of the current database and uploads, restore the selected SQLite snapshot to the configured `DB_PATH`, restore the corresponding upload archive to `UPLOAD_DIR`, remove stale SQLite `-wal`/`-shm` sidecars only while the app is stopped, then restart and verify `/api/health` and representative records/documents. Restoring the database without matching uploads can leave document references broken. Keep the original snapshot until the restored service is validated.
 
-## Where to Host: Main Root (`/`) vs `docs/`
+## CI and license
 
-| Hosting Type | Platform Examples | Root Directory | Build Command | Start / Publish Setting |
-| --- | --- | --- | --- | --- |
-| **Live Full-Stack (Node + SQLite)** | Render, Railway, Fly.io, Heroku, VPS | `/` *(main root)* | `npm run build` | Start: `npm start` *(uses `Procfile`, serves `docs/`)* |
-| **Static Demo (Wasmer Edge)** | Wasmer Edge | `/` *(main root)* | `npm run build` | Auto-reads `Staticfile` (`root: docs`) |
-| **Static Demo (GitHub Pages)** | GitHub Pages | `main` branch | *(prebuilt)* | Folder: **`/docs`** *(includes `.nojekyll`)* |
-| **Static Demo (Other CDNs)** | Netlify, Cloudflare Pages | `/` *(main root)* | `npm run build` | Publish / Output directory: **`docs`** |
-
----
-
-## Core Role Workflows
-
-- **Citizen**: Transparent fee-capped catalog, 4-step request wizard, 7-stage tracker, single-document `v2` re-upload without losing approved files, simulated escrow ledger, agent ratings, disputes, certificate PDF download, and print-ready SVG QR acknowledgement receipts.
-- **Agent**: Admin-gated KYC onboarding, open request marketplace with 409 conflict protection, Kanban / List SLA queue, split-screen document workbench (zoom, rotate, approve/flag per file), government acknowledgement entry, certificate PDF issuance, and earnings view.
-- **Admin**: 3 Chart.js analytics dashboards, service/fee/checklist manager, KYC verification queue, force-reassign & dispute refund desk, multi-sheet `.xlsx` exports (live backend) / CSV summary (demo mode), and immutable audit log with JSON inspection.
-- **Public**: PII-free Reference ID verification exposing only status metadata, masked references, and escrow status.
-
----
-
-## Environment Variables
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `PORT` | `5000` | HTTP server port (binds to `0.0.0.0`) |
-| `JWT_SECRET` | dev fallback *(blocked in prod)* | Required secret key (≥32 chars, non-placeholder) when `NODE_ENV=production` |
-| `DB_PATH` | `data/govbridge.sqlite` | Path to SQLite database file (also accepts legacy `GOVBRIDGE_DB_PATH`) |
-| `UPLOAD_DIR` | `uploads` | Directory for private RBAC-gated uploads |
-| `LOGIN_RATE_LIMIT_MAX` | `20` | Max login requests per 15-minute window per IP |
-| `REGISTER_RATE_LIMIT_MAX` | `10` | Max registration requests per 15-minute window per IP |
-
-## License
-
-MIT
-
----
-
-## Step-by-Step Production Deployment (Single Node Service)
-
-1. **Create a Node 22+ web service** (Render using `render.yaml`, or Docker using `Dockerfile`, or any VPS).
-2. **Attach a persistent disk** (e.g., `/var/data`) so SQLite data and private uploads survive restarts and redeploys.
-3. **Set environment variables** (see `.env.example`):
-   - `NODE_ENV=production`
-   - `PORT=5000`
-   - `JWT_SECRET=<random string >= 32 chars>`
-   - `VITE_DEMO_MODE=false` *(Live Mode only — no silent fallback to demo data)*
-   - `DB_PATH=/var/data/govbridge.sqlite`
-   - `UPLOAD_DIR=/var/data/uploads`
-   - `BACKUP_DIR=/var/data/backups`
-   - `APP_URL=https://your-domain.example`
-   - Optional email relay: `MAIL_WEBHOOK_URL`, `MAIL_WEBHOOK_TOKEN`, `MAIL_FROM`
-   - Optional Razorpay **Test Mode**: `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`
-4. **Build & start**: `npm ci && npm run build` → `npm start`.
-5. **Health check**: `GET /api/health` returns `{ ok: true, db: "ok", uploads: "writable" }` (or `503` if storage fails).
-6. **First launch**: Open the app URL to complete **First-Admin Setup**.
-7. **Automated Backups**: Schedule `npm run backup` (e.g., daily cron). Uses `node:sqlite` online backup into `BACKUP_DIR` and keeps the newest 14 snapshots by default (`--keep N`).
-   - **Restore**: Stop the server, copy the chosen snapshot `.sqlite` file over `DB_PATH`, remove stale `-wal`/`-shm` files if present, and restart.
-8. **Static Demo Build (Optional)**: Only when intentionally hosting a browser-only demo preview (e.g., GitHub Pages), run `npm run build:demo` (`VITE_DEMO_MODE=true`).
+GitHub Actions runs `npm ci`, `npm test`, `npm run build`, and `npm run build:docs` on every push and pull request. The project is licensed under MIT.

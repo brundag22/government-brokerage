@@ -18,6 +18,23 @@ function handleHttpError(res, err) {
   throw err;
 }
 
+router.get('/data-deletion-requests', (_req, res) => {
+  const requests = db.prepare('SELECT id, user_id, requester_name, requester_email, reason, status, resolution_note, created_at, resolved_at FROM data_deletion_requests ORDER BY created_at DESC LIMIT 200').all();
+  res.json({ requests });
+});
+
+router.patch('/data-deletion-requests/:id', (req, res) => {
+  const status = String(req.body?.status || '').trim();
+  const note = String(req.body?.resolution_note || '').trim().slice(0, 1000);
+  if (!['reviewing', 'completed', 'declined'].includes(status)) return res.status(400).json({ error: 'Choose a valid review status.' });
+  const current = db.prepare('SELECT id, user_id FROM data_deletion_requests WHERE id = ?').get(req.params.id);
+  if (!current) return res.status(404).json({ error: 'Deletion request not found.' });
+  db.prepare("UPDATE data_deletion_requests SET status = ?, resolution_note = ?, resolved_at = CASE WHEN ? IN ('completed', 'declined') THEN datetime('now') ELSE NULL END WHERE id = ?")
+    .run(status, note, status, current.id);
+  writeAudit({ actor: req.user, action: 'DATA_DELETION_REQUEST_REVIEWED', entityType: 'data_deletion_request', entityId: current.id, details: { status }, req, strict: true });
+  res.json({ ok: true, id: current.id, status });
+});
+
 // 3 Chart.js analytics dashboard datasets + KPI overview
 router.get('/analytics', (_req, res) => {
   const kpis = db.prepare(`

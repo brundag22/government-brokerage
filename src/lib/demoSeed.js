@@ -364,9 +364,7 @@ export function buildDemoSeed() {
     { id: 6, request_id: 6, payer_id: 5, payee_id: null, amount_inr: 450, govt_fee_inr: 100, agent_fee_inr: 350, status: 'initiated', reference_code: 'ESC-KA26-0006', notes: 'Simulated escrow initiated for marketplace request.', created_at: daysAgo(0.5), updated_at: daysAgo(0.5) },
   ];
 
-  const ratings = [
-    { id: 1, request_id: 1, citizen_id: 2, agent_id: 3, score: 5, comment: 'Clear document feedback and delivered two days ahead of SLA.', created_at: daysAgo(7) },
-  ];
+  const ratings = [];
 
   const disputes = [
     {

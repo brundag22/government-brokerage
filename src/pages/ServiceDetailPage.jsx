@@ -10,6 +10,12 @@ export function ServiceDetailPage({ serviceKey, user, onBack, onStartApply }) {
   const [service, setService] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const serviceLabel = `${service?.name || ''} ${service?.code || ''}`.toLowerCase();
+  const officialRoute = /rtc|land|survey|mutation|khata/.test(serviceLabel)
+    ? { label: 'Karnataka Land Records official portal', url: 'https://landrecords.karnataka.gov.in/' }
+    : /income|caste|domicile|residence|nadakacheri/.test(serviceLabel)
+      ? { label: 'Nadakacheri official portal', url: 'https://nadakacheri.karnataka.gov.in/ajsk' }
+      : { label: 'Seva Sindhu official service directory', url: 'https://sevasindhu.karnataka.gov.in/Sevasindhu/DepartmentServices' };
 
   useEffect(() => {
     let active = true;
@@ -67,6 +73,11 @@ export function ServiceDetailPage({ serviceKey, user, onBack, onStartApply }) {
               <p className="text-sm text-muted" style={{ marginTop: 4 }}>{service.department}</p>
             </div>
             <p className="text-sm text-secondary">{service.description}</p>
+            <div className="official-route-note">
+              <strong>Apply through the official government route</strong>
+              <p>This link opens an official service portal directory. Confirm that it covers this specific service and check its current requirements.</p>
+              <a href={officialRoute.url} target="_blank" rel="noreferrer">{officialRoute.label} <ArrowRight size={14} /></a>
+            </div>
 
             <NextActionBanner
               statusLabel="Ready to apply"
@@ -115,11 +126,9 @@ export function ServiceDetailPage({ serviceKey, user, onBack, onStartApply }) {
                 {formatINR(service.govt_fee_inr + service.max_agent_fee_inr)}
               </span>
             </div>
-            {!service.is_verified_data && (
-              <p className="text-xs text-muted" style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
-                <ShieldAlert size={13} /> Fees shown are sample pilot values — not official government rates.
-              </p>
-            )}
+            <p className="text-xs text-muted" style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
+              <ShieldAlert size={13} /> Catalog figures are estimates, not an authoritative fee schedule. Confirm charges through the linked official portal. Payments are simulated/test-mode only.
+            </p>
           </div>
 
           <div className="glass-card stack-sm">

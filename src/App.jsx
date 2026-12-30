@@ -24,6 +24,7 @@ import { ServiceDetailPage } from './pages/ServiceDetailPage.jsx';
 import { CitizenPortal } from './pages/CitizenPortal.jsx';
 import { AgentPortal } from './pages/AgentPortal.jsx';
 import { AdminPortal } from './pages/AdminPortal.jsx';
+import { InfoPage, NotFoundPage } from './pages/InfoPage.jsx';
 
 const THEME_KEY = 'govbridge_theme';
 const VALID_VIEWS = new Set([
@@ -36,6 +37,8 @@ const VALID_VIEWS = new Set([
   'verify',
   'service',
   'portal',
+  'info',
+  'not-found',
 ]);
 
 function parseHashRoute() {
@@ -48,14 +51,15 @@ function parseHashRoute() {
     return { view: 'service', serviceKey: decodeURIComponent(segs[1]), token: '' };
   }
   const candidate = (segs[0] || '').toLowerCase();
-  if (!candidate || !VALID_VIEWS.has(candidate)) {
-    return { view: 'landing', serviceKey: '', token: params.get('token') || '' };
-  }
-  return { view: candidate, serviceKey: '', token: params.get('token') || '' };
+  if (!candidate) return { view: 'landing', serviceKey: '', infoPage: '', token: params.get('token') || '' };
+  if (candidate === 'info') return { view: 'info', serviceKey: '', infoPage: (segs[1] || 'about').toLowerCase(), token: params.get('token') || '' };
+  if (!VALID_VIEWS.has(candidate)) return { view: 'not-found', serviceKey: '', infoPage: '', token: '' };
+  return { view: candidate, serviceKey: '', infoPage: '', token: params.get('token') || '' };
 }
 
-function buildHash(view, { serviceKey = '', token = '' } = {}) {
+function buildHash(view, { serviceKey = '', token = '', infoPage = '' } = {}) {
   if (view === 'service' && serviceKey) return `#/services/${encodeURIComponent(serviceKey)}`;
+  if (view === 'info') return `#/info/${encodeURIComponent(infoPage || 'about')}`;
   if (view === 'landing') return '#/';
   if (token) return `#/${view}?token=${encodeURIComponent(token)}`;
   return `#/${view}`;
@@ -63,7 +67,7 @@ function buildHash(view, { serviceKey = '', token = '' } = {}) {
 
 export default function App() {
   const [theme, setTheme] = useState(() => {
-    try { return localStorage.getItem(THEME_KEY) || 'dark'; } catch { return 'dark'; }
+    try { return localStorage.getItem(THEME_KEY) || 'light'; } catch { return 'light'; }
   });
   const demoMode = isDemoMode();
   const [serverError, setServerError] = useState('');
@@ -79,6 +83,7 @@ export default function App() {
     const nextRoute = {
       view: safeView,
       serviceKey: opts.serviceKey || '',
+      infoPage: opts.page || '',
       token: opts.token || '',
     };
     setRoute(nextRoute);
@@ -110,6 +115,11 @@ export default function App() {
     document.documentElement.setAttribute('data-theme', theme);
     try { localStorage.setItem(THEME_KEY, theme); } catch { /* ignore */ }
   }, [theme]);
+
+  useEffect(() => {
+    const labels = { landing: 'Home', login: 'Sign in', register: 'Create account', 'forgot-password': 'Forgot password', 'reset-password': 'Reset password', 'verify-email': 'Verify email', verify: 'Verify reference', info: route.infoPage || 'Information', 'not-found': 'Page not found' };
+    document.title = `${labels[route.view] || 'Service portal'} | GovBridge`;
+  }, [route.view, route.infoPage]);
 
   const toggleTheme = () => setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
 
@@ -283,6 +293,10 @@ export default function App() {
             onBack={() => navigate(user ? 'portal' : 'landing')}
             onStartApply={handleStartApply}
           />
+        ) : route.view === 'info' ? (
+          <InfoPage page={route.infoPage} user={user} onNavigate={navigate} onToast={addToast} />
+        ) : route.view === 'not-found' ? (
+          <NotFoundPage onNavigate={navigate} />
         ) : route.view === 'verify-email' ? (
           <div className="container">
             <VerifyEmailView
@@ -316,13 +330,14 @@ export default function App() {
               onSuccess={handleAuthSuccess}
               onSwitchRegister={() => navigate('register')}
               onForgotPassword={() => navigate('forgot-password')}
+              onVerifyReference={() => navigate('verify')}
               onDemoLogin={handleDemoLogin}
               onToast={addToast}
             />
           </div>
         ) : !user && route.view === 'register' ? (
           <div className="container">
-            <RegisterView onSuccess={handleAuthSuccess} onSwitchLogin={() => navigate('login')} onToast={addToast} />
+            <RegisterView onGoVerify={(token) => navigate('verify-email', { token })} onSwitchLogin={() => navigate('login')} onToast={addToast} />
           </div>
         ) : !user ? (
           <LandingPage demoMode={demoMode} onNavigate={navigate} onOpenService={handleOpenService} onDemoLogin={handleDemoLogin} />
@@ -341,7 +356,7 @@ export default function App() {
         )}
       </main>
 
-      <Footer />
+      <Footer onNavigate={navigate} />
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </>
   );

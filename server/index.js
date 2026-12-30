@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +27,66 @@ const app = express();
 const PORT = Number(process.env.PORT || 5000);
 const HOST = process.env.HOST || '0.0.0.0';
 
-app.use(cors());
+const appUrl = String(process.env.APP_URL || (process.env.NODE_ENV === 'production' ? '' : `http://localhost:${PORT}`)).trim();
+let appOrigin = '';
+if (appUrl) {
+  try {
+    const parsedAppUrl = new URL(appUrl);
+    if (!['http:', 'https:'].includes(parsedAppUrl.protocol)) throw new Error('Unsupported protocol');
+    if (process.env.NODE_ENV === 'production' && parsedAppUrl.protocol !== 'https:') throw new Error('HTTPS required');
+    if (parsedAppUrl.username || parsedAppUrl.password || parsedAppUrl.pathname !== '/' || parsedAppUrl.search || parsedAppUrl.hash) {
+      throw new Error('APP_URL must be an origin only.');
+    }
+    appOrigin = parsedAppUrl.origin;
+  } catch {
+    throw new Error('APP_URL must be a valid HTTPS application URL in production.');
+  }
+} else if (process.env.NODE_ENV === 'production') {
+  throw new Error('APP_URL must be configured in production.');
+}
+const setupToken = String(process.env.SETUP_TOKEN || '').trim();
+const setupTokenLooksLikePlaceholder = /^(change|replace|your|example|placeholder|sample)([-_\s]|$)/i.test(setupToken);
+if (process.env.NODE_ENV === 'production' && (setupToken.length < 32 || setupTokenLooksLikePlaceholder)) {
+  throw new Error('SETUP_TOKEN must be configured with at least 32 characters in production.');
+}
+
+const proxySetting = String(process.env.TRUST_PROXY || '').trim();
+const trustProxy = !proxySetting || proxySetting === 'false'
+  ? false
+  : proxySetting === 'true'
+    ? 1
+    : /^\d+$/.test(proxySetting)
+      ? Number(proxySetting)
+      : proxySetting;
+app.set('trust proxy', trustProxy);
+
+app.use(helmet({
+  crossOriginEmbedderPolicy: false,
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      baseUri: ["'self'"],
+      connectSrc: ["'self'"],
+      fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+      formAction: ["'self'"],
+      frameAncestors: ["'none'"],
+      imgSrc: ["'self'", 'data:', 'blob:'],
+      objectSrc: ["'none'"],
+      scriptSrc: ["'self'"],
+      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+      ...(process.env.NODE_ENV === 'production' ? { upgradeInsecureRequests: [] } : {}),
+    },
+  },
+}));
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || origin === appOrigin) return callback(null, true);
+    const error = new Error('Origin is not allowed.');
+    error.status = 403;
+    callback(error);
+  },
+  optionsSuccessStatus: 204,
+}));
 
 // Mount raw-body Razorpay webhook BEFORE express.json() so HMAC signature matches exact payload bytes
 app.post(
@@ -53,7 +113,7 @@ app.get('/api/health', (_req, res) => {
     res.status(503).json({
       ok: false,
       service: 'govbridge-api',
-      error: err.message || 'Unhealthy storage state',
+      error: 'Storage is unavailable.',
       timestamp: new Date().toISOString(),
     });
   }
@@ -86,9 +146,13 @@ app.use((err, _req, res, _next) => {
     return res.status(400).json({ error: 'File exceeds the 5 MB upload limit.' });
   }
   if (err) {
-    return res.status(400).json({ error: err.message || 'Bad request' });
+    if (err.status && err.status < 500) {
+      return res.status(err.status).json({ error: err.status === 403 ? 'Request origin is not allowed.' : 'Invalid request.' });
+    }
+    console.error('[server] Request failed:', err.message || 'unknown error');
+    return res.status(500).json({ error: 'Internal server error.' });
   }
-  res.status(500).json({ error: 'Internal server error' });
+  res.status(500).json({ error: 'Internal server error.' });
 });
 
 // Serve strictly the built public frontend from docs/ (or dist/ fallback)
